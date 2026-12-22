@@ -111,7 +111,8 @@ static Buffer uploadBuffer(const void*data,VkDeviceSize size,VkBufferUsageFlags 
 
 struct Image{ VkImage img=VK_NULL_HANDLE; VkDeviceMemory mem=VK_NULL_HANDLE; VkImageView view=VK_NULL_HANDLE; };
 static Image makeImage(uint32_t w,uint32_t h,VkFormat fmt,VkImageUsageFlags usage,
-                       VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT){
+                       VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT,
+                       VkImageAspectFlags aspect=VK_IMAGE_ASPECT_COLOR_BIT){
   Image im;
   VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   ci.imageType=VK_IMAGE_TYPE_2D; ci.format=fmt; ci.extent={w,h,1};
@@ -127,7 +128,7 @@ static Image makeImage(uint32_t w,uint32_t h,VkFormat fmt,VkImageUsageFlags usag
   VK_CHECK(vkBindImageMemory(C.dev,im.img,im.mem,0));
   VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
   vi.image=im.img; vi.viewType=VK_IMAGE_VIEW_TYPE_2D; vi.format=fmt;
-  vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+  vi.subresourceRange={aspect,0,1,0,1};
   VK_CHECK(vkCreateImageView(C.dev,&vi,nullptr,&im.view));
   return im;
 }
@@ -185,13 +186,8 @@ struct Target{
     }
     if(depth){
       VkFormat df=VK_FORMAT_D32_SFLOAT;
-      depthImg=makeImage(w,h,df,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,samples);
-      // fix aspect for depth view
-      vkDestroyImageView(C.dev,depthImg.view,nullptr);
-      VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-      vi.image=depthImg.img; vi.viewType=VK_IMAGE_VIEW_TYPE_2D; vi.format=df;
-      vi.subresourceRange={VK_IMAGE_ASPECT_DEPTH_BIT,0,1,0,1};
-      VK_CHECK(vkCreateImageView(C.dev,&vi,nullptr,&depthImg.view));
+      depthImg=makeImage(w,h,df,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,samples,
+                         VK_IMAGE_ASPECT_DEPTH_BIT);
       VkAttachmentDescription da{}; da.format=df; da.samples=samples;
       da.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR; da.storeOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
       da.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE; da.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
