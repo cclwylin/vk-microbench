@@ -1,5 +1,4 @@
-// vk-microbench: triangle rate / pixel fill rate / texel fill rate
-// Single-file Vulkan 1.0 micro-benchmark. Offscreen, timestamp-query timed.
+// vk-microbench: triangle, pixel and texel rates, cross-frame shader overlap
 // SPDX-License-Identifier: MIT
 #include <vulkan/vulkan.h>
 #include <algorithm>
@@ -22,6 +21,8 @@ struct Options{
   double targetMs=200.0;
   uint32_t triangles=1000000, width=1920, height=1080, layers=16;
   uint32_t triSize=2, triRT=1024, msaa=1, samples=16, texSize=1024;
+  uint32_t frames=2, iterations=128;
+  std::string csOrder="after", overlapMode="trace";
   float aniso=1.0f;
   bool depth=false, blend=false, sweep=true;
 };
@@ -37,7 +38,7 @@ static void usage(){
   printf(
 "vk-microbench - triangle / pixel fill / texel fill micro-benchmark\n"
 "Usage: vk-microbench [options]\n"
-"  --test triangle|pixel|texel|all   (default all, with default sweep)\n"
+"  --test triangle|pixel|texel|all|overlap   (default all: three rate tests)\n"
 "  --no-sweep            run single config from flags below\n"
 "  --device N            physical device index (see --list-devices)\n"
 "  --list-devices\n"
@@ -48,7 +49,11 @@ static void usage(){
 "Pixel:    --width W --height H --layers N --format rgba8|bgra8|rgba16f\n"
 "          --msaa 1|2|4|8 --depth on|off --blend on|off\n"
 "Texel:    --samples N (per pixel) --tex-size PX --filter nearest|linear\n"
-"          --aniso F (1=off)  plus pixel width/height/format/msaa\n");
+"          --aniso F (1=off)  plus pixel width/height/format/msaa\n"
+"Overlap:  --frames 2..8 (default 2) --iterations 1..4096 (default 128)\n"
+"          --cs-order before|after (relative to graphics, default after)\n"
+"          --overlap-mode trace|serial|clock (default trace, one batch)\n"
+"          clock uses --repeats and requires VK_KHR_shader_clock.\n");
 }
 
 struct Ctx{
@@ -231,10 +236,11 @@ struct PipeCfg{
   VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT;
   VkDescriptorSetLayout dsl=VK_NULL_HANDLE;
   uint32_t pushBytes=16;
+  VkShaderStageFlags pushStages=VK_SHADER_STAGE_FRAGMENT_BIT;
 };
 struct Pipeline{ VkPipeline pipe; VkPipelineLayout layout; };
 static Pipeline makePipeline(VkRenderPass rp,const PipeCfg&cfg){
-  VkPushConstantRange pcr{VK_SHADER_STAGE_FRAGMENT_BIT,0,cfg.pushBytes};
+  VkPushConstantRange pcr{cfg.pushStages,0,cfg.pushBytes};
   VkPipelineLayoutCreateInfo lci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
   lci.setLayoutCount=cfg.dsl?1:0; lci.pSetLayouts=cfg.dsl?&cfg.dsl:nullptr;
   lci.pushConstantRangeCount=1; lci.pPushConstantRanges=&pcr;
@@ -505,6 +511,8 @@ static void benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texS
   vkDestroySampler(C.dev,sampler,nullptr); freeImage(img);
 }
 
+#include "overlap.h"
+
 int main(int argc,char**argv){
   bool listDevices=false;
   for(int i=1;i<argc;i++){
@@ -529,16 +537,32 @@ int main(int argc,char**argv){
     else if(argVal(argc,argv,i,"--tex-size",v)) O.texSize=strtoul(v.c_str(),nullptr,10);
     else if(argVal(argc,argv,i,"--filter",v)) O.filter=v;
     else if(argVal(argc,argv,i,"--aniso",v)) O.aniso=atof(v.c_str());
+    else if(argVal(argc,argv,i,"--frames",v)) O.frames=overlap::number("--frames",v,2,8);
+    else if(argVal(argc,argv,i,"--iterations",v)) O.iterations=overlap::number("--iterations",v,1,4096);
+    else if(argVal(argc,argv,i,"--cs-order",v)) O.csOrder=v;
+    else if(argVal(argc,argv,i,"--overlap-mode",v)) O.overlapMode=v;
     else if(!strcmp(argv[i],"--no-sweep")) O.sweep=false;
     else if(!strcmp(argv[i],"--list-devices")) listDevices=true;
     else if(!strcmp(argv[i],"-h")||!strcmp(argv[i],"--help")){ usage(); return 0; }
     else { fprintf(stderr,"unknown arg %s\n",argv[i]); usage(); return 1; }
   }
 
+  bool doOverlap=O.test=="overlap";
+  bool sampleClock=doOverlap && O.overlapMode=="clock";
+  if(doOverlap && !sampleClock && O.overlapMode!="trace" && O.overlapMode!="serial"){
+    fprintf(stderr,"--overlap-mode expects trace, serial or clock\n"); return 1;
+  }
+  if(O.repeats<1 || (O.csOrder!="before" && O.csOrder!="after")){
+    fprintf(stderr,"expected positive --repeats and --cs-order before|after\n"); return 1;
+  }
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.pApplicationName="vk-microbench"; app.apiVersion=VK_API_VERSION_1_0;
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   ici.pApplicationInfo=&app;
+  const char* featuresExt=VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+  if(sampleClock){
+    ici.enabledExtensionCount=1; ici.ppEnabledExtensionNames=&featuresExt;
+  }
   VK_CHECK(vkCreateInstance(&ici,nullptr,&C.inst));
   uint32_t ndev=0; VK_CHECK(vkEnumeratePhysicalDevices(C.inst,&ndev,nullptr));
   if(ndev==0){ fprintf(stderr,"no Vulkan physical device\n"); return 1; }
@@ -562,21 +586,26 @@ int main(int argc,char**argv){
       if(p.deviceType==VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) sel=(int)i;
     }
   }
+  if((uint32_t)sel>=ndev){ fprintf(stderr,"invalid --device\n"); return 1; }
   C.phys=devs[sel];
   vkGetPhysicalDeviceProperties(C.phys,&C.props);
   vkGetPhysicalDeviceMemoryProperties(C.phys,&C.memProps);
   printf("device: %s (api %u.%u.%u, timestampPeriod %.1f ns)\n",C.props.deviceName,
          VK_VERSION_MAJOR(C.props.apiVersion),VK_VERSION_MINOR(C.props.apiVersion),
          VK_VERSION_PATCH(C.props.apiVersion),(double)C.props.limits.timestampPeriod);
-  if(!C.props.limits.timestampComputeAndGraphics)
+  if(!doOverlap && !C.props.limits.timestampComputeAndGraphics)
     fprintf(stderr,"warning: timestamps may not be supported on graphics queue\n");
 
   uint32_t nq=0; vkGetPhysicalDeviceQueueFamilyProperties(C.phys,&nq,nullptr);
   std::vector<VkQueueFamilyProperties> qfs(nq);
   vkGetPhysicalDeviceQueueFamilyProperties(C.phys,&nq,qfs.data());
   C.qfam=UINT32_MAX;
-  for(uint32_t i=0;i<nq;i++) if(qfs[i].queueFlags&VK_QUEUE_GRAPHICS_BIT){ C.qfam=i; break; }
-  if(C.qfam==UINT32_MAX){ fprintf(stderr,"no graphics queue\n"); return 1; }
+  VkQueueFlags required=VK_QUEUE_GRAPHICS_BIT;
+  if(doOverlap) required|=VK_QUEUE_COMPUTE_BIT;
+  for(uint32_t i=0;i<nq;i++) if((qfs[i].queueFlags&required)==required){ C.qfam=i; break; }
+  if(C.qfam==UINT32_MAX){
+    fprintf(stderr,"no %s queue\n",doOverlap?"graphics+compute":"graphics"); return 1;
+  }
   float prio=1.0f;
   VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
   qci.queueFamilyIndex=C.qfam; qci.queueCount=1; qci.pQueuePriorities=&prio;
@@ -588,11 +617,28 @@ int main(int argc,char**argv){
   }
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
   dci.queueCreateInfoCount=1; dci.pQueueCreateInfos=&qci; dci.pEnabledFeatures=&feats;
+  VkPhysicalDeviceShaderClockFeaturesKHR clockFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR};
+  const char* clockExt=VK_KHR_SHADER_CLOCK_EXTENSION_NAME;
+  if(sampleClock){
+    if(!overlap::enableFeatures(clockFeatures,feats)){
+      vkDestroyInstance(C.inst,nullptr);
+      return 1;
+    }
+    dci.enabledExtensionCount=1; dci.ppEnabledExtensionNames=&clockExt;
+    dci.pNext=&clockFeatures;
+  }
   VK_CHECK(vkCreateDevice(C.phys,&dci,nullptr,&C.dev));
   vkGetDeviceQueue(C.dev,C.qfam,0,&C.queue);
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   pci.queueFamilyIndex=C.qfam; pci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   VK_CHECK(vkCreateCommandPool(C.dev,&pci,nullptr,&C.pool));
+  if(doOverlap){
+    bool ok=overlap::run();
+    vkDestroyCommandPool(C.dev,C.pool,nullptr);
+    vkDestroyDevice(C.dev,nullptr);
+    vkDestroyInstance(C.inst,nullptr);
+    return ok?0:1;
+  }
   VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
   qpci.queryType=VK_QUERY_TYPE_TIMESTAMP; qpci.queryCount=2;
   VK_CHECK(vkCreateQueryPool(C.dev,&qpci,nullptr,&C.queries));
