@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x_id=0) in;
+layout(constant_id=1) const uint stride=1u;
+layout(set=0,binding=0,std430) writeonly buffer Out {uint outval[];};
+shared uint tile[64*33];
+void main(){
+  uint lane=gl_LocalInvocationIndex;
+  for(uint j=lane;j<64u*33u;j+=64u) tile[j]=j+1u;
+  barrier();
+  uint sum=0u;
+  for(uint i=0u;i<32u;i++) sum+=tile[lane*stride+i];
+  outval[gl_GlobalInvocationID.x]=sum;
+}

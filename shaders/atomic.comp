@@ -1,0 +1,20 @@
+#version 450
+layout(local_size_x_id=0) in;
+layout(constant_id=1) const uint fanIn=1u;
+layout(set=0,binding=0,std430) buffer Out {uint outval[];};
+#ifdef SHARED
+shared uint counters[64];
+#endif
+void main(){
+  uint lane=gl_LocalInvocationIndex;
+  uint id=gl_GlobalInvocationID.x;
+#ifdef SHARED
+  counters[lane]=0u;
+  barrier();
+  for(uint i=0u;i<32u;i++) atomicAdd(counters[lane/fanIn],1u);
+  barrier();
+  outval[id]=counters[lane];
+#else
+  for(uint i=0u;i<32u;i++) atomicAdd(outval[id/fanIn],1u);
+#endif
+}

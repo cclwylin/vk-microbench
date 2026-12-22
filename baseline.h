@@ -223,6 +223,12 @@ struct Dispatch{
     return true;
   }
 
+  bool clear=false;
+  std::vector<uint32_t> specialization() const{
+    if(minimal || chase) return {local};
+    return {local,factor};
+  }
+
   VkShaderModule createShader() const{
     if(minimal) return module(kMinimalComp);
     if(!memory) return module(kFmaComp);
@@ -263,7 +269,7 @@ struct Dispatch{
 };
 
 // Verification is an extra submit, outside the dispatch under test.
-static bool verify(const Dispatch& d,const Buffer& output){
+template<class Job> static bool verify(const Job& d,const Buffer& output){
   auto host=makeBuffer(output.size,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   auto cb=beginCmd();
@@ -288,15 +294,19 @@ static bool verify(const Dispatch& d,const Buffer& output){
   return true;
 }
 
-static bool dispatch(Manifest& m){
-  Dispatch d;
+template<class Job=Dispatch> static bool dispatch(Manifest& m){
+  Job d;
   if(!d.setup(m)) return false;
   Buffer buffers[2];
-  buffers[0]=makeBuffer(std::max(1u,d.outputWords)*4u,
+  if(d.clear){
+    std::vector<uint32_t> zeros(d.outputWords);
+    buffers[0]=uploadBuffer(zeros.data(),zeros.size()*4u,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+  }else buffers[0]=makeBuffer(std::max(1u,d.outputWords)*4u,
       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   if(!d.input.empty())
     buffers[1]=uploadBuffer(d.input.data(),d.input.size()*4u,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-  m.field("workload_submit",d.input.empty()?0:1);
+  m.field("workload_submit",unsigned(!d.input.empty())+unsigned(d.clear));
 
   uint32_t count=d.input.empty()?1:2;
   VkDescriptorSetLayoutBinding bindings[2]{};
@@ -328,9 +338,10 @@ static bool dispatch(Manifest& m){
   pci.setLayoutCount=1; pci.pSetLayouts=&layout;
   pci.pushConstantRangeCount=1; pci.pPushConstantRanges=&pc;
   VK_CHECK(vkCreatePipelineLayout(C.dev,&pci,nullptr,&pl));
-  uint32_t values[]={d.local,d.factor};
-  VkSpecializationMapEntry entries[]={{0,0,4},{1,4,4}};
-  VkSpecializationInfo spec{d.minimal||d.chase?1u:2u,entries,sizeof(values),values};
+  auto values=d.specialization();
+  std::vector<VkSpecializationMapEntry> entries;
+  for(uint32_t i=0;i<values.size();i++) entries.push_back({i,i*4,4});
+  VkSpecializationInfo spec{uint32_t(entries.size()),entries.data(),values.size()*4,values.data()};
   VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
   ci.layout=pl;
   ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;

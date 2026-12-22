@@ -1,0 +1,23 @@
+#version 450
+layout(local_size_x_id=0) in;
+layout(constant_id=1) const uint chains=1u;
+layout(constant_id=2) const uint words=64u;
+layout(set=0,binding=0,std430) writeonly buffer Out {uint outval[];};
+shared uint tile[words];
+void main(){
+  uint id=gl_GlobalInvocationID.x;
+  uint lane=gl_LocalInvocationIndex;
+  for(uint j=lane;j<words;j+=64u) tile[j]=id+j;
+  barrier();
+  vec4 a=vec4(0.0,0.25,0.5,0.75)+float(id&63u);
+  vec4 b=a+1.0,c=a+2.0,d=a+3.0,e=a+4.0,f=a+5.0,g=a+6.0,h=a+7.0;
+  const vec4 m=vec4(0.9921875), k=vec4(0.0625);
+  for(uint i=0u;i<128u/chains;i++){
+    a=fma(a,m,k);
+    if(chains>=4u){ b=fma(b,m,k); c=fma(c,m,k); d=fma(d,m,k); }
+    if(chains==8u){ e=fma(e,m,k); f=fma(f,m,k); g=fma(g,m,k); h=fma(h,m,k); }
+  }
+  if(chains==8u) a+=(e+f)+(g+h);
+  if(chains>=4u) a+=(b+c)+d;
+  outval[id]=floatBitsToUint(dot(a,vec4(1.0)))^tile[(id*17u+1u)%words];
+}

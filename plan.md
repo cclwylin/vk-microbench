@@ -6,7 +6,7 @@
 
 ## 總數與原有測項
 
-**全計畫共 40 個測試主題，已包含原有測項。** 其中 P0 有 10 項、P1 有 19 項、P2 有 11 項。按實作進度分為 11 項現有、5 項部分支援、24 項規劃中。
+**全計畫共 40 個測試主題，已包含原有測項。** 其中 P0 有 10 項、P1 有 19 項、P2 有 11 項。按實作進度分為 29 項現有、1 項部分支援、10 項規劃中。
 
 **原始測試與跨幀對照**共 23 組，含原本 19 組與 4 組跨幀對照。預設 `--test all` 仍只跑原本的 19 組。跨幀的九格是每對 frame 的觀察值，毋須為每格另跑一次。
 
@@ -32,6 +32,29 @@ python3 tools/p0.py --id 8 --id 9 --max-kib 1024 --run --verify --out checks
 ```
 
 第一條只列出命令，第二條逐組執行，第三條示範縮小工作集並回讀計算結果。腳本預設使用 `./build/vk-microbench`，可用 `--bin` 指定其他路徑。JSON 記錄工作量，trace 仍需用擷取工具錄製。見 [README](README.md#fixed-workloads-for-simulator-captures)。
+
+### P1 執行入口
+
+P1 的 19 個主題共 **196 組**固定設定，含 75 組 compute 和 121 組 graphics。P0 和 P1 兩份預設清單合計 291 組。原始 19 組 rate 測試仍保留獨立入口。
+
+| ID | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 組數 | 4 | 8 | 9 | 4 | 15 | 3 | 9 | 8 | 7 | 8 |
+
+| ID | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 組數 | 15 | 20 | 6 | 12 | 18 | 24 | 6 | 2 | 18 |
+
+```sh
+./build/vk-microbench --list-p1
+./build/vk-microbench --test p1 --op 28-dependent --json dependent.json
+python3 tools/p1.py --id 14 --id 19 --wave-size 32 --run --out p1-traces
+python3 tools/p1.py --run --verify --require-all --out p1-checks
+```
+
+- 錄製時省略 `--verify`，用 JSON 中從 0 起算的 `workload_submit` 定位工作。P1 不做校正或計時。效能與 counter 由 simulator 取得。
+- 功能檢查時加 `--verify`，在工作完成後回讀，與 CPU 計算值、像素覆蓋或取樣結果比對。每次使用新的輸出目錄。`11-fp16` 需要 Vulkan 1.2 的 `shaderFloat16`，不支援時跳過，加上 `--require-all` 會將跳過視為失敗。
+- 第 14、19 項的 `--wave-size` 預設為 32，只控制邏輯分組。第 16 項用 8 MiB 工作集製造 cache 壓力，是否驅逐要看 counter。第 17 項以 4 KiB page、64 B cache line 計算位址。第 19 項的跨 workgroup 共用位址只適用於 SSBO。
 
 ## 1. 先跑這四筆
 
@@ -98,25 +121,25 @@ python3 tools/p0.py --id 8 --id 9 --max-kib 1024 --run --verify --out checks
 
 | ID | 狀態 | 測法與參數 | 要看的數據 |
 |---|---|---|---|
-| 11 | 規劃 | 同一 shader 切換 FP16 / FP32 / INT32 與 FP+INT 混合，檢查實際 ISA | 指令吞吐、雙發射、型別轉換、硬體是否真的使用 FP16 |
-| 12 | 規劃 | reciprocal、rsqrt、sin、exp2 分別跑單鏈與獨立鏈 | 特殊函數單元 busy、每次展開後的指令數、相依延遲 |
-| 13 | 規劃 | 保持運算量，調整同時存活的值與每組 shared memory | registers/thread、spill bytes、active waves、資源限制點 |
-| 14 | 規劃 | 等量分支工作，對照全 wave 同向、連續半數、奇偶 lane、固定亂數 | active lane 比例、分支重聚成本、每次有效輸出指令數 |
-| 15 | 規劃 | 固定讀取量，掃 4 / 8 / 16 / 64 / 128 B stride 與 0 / 4 / 16 B 偏移 | requests、sectors/request、有效 bytes ÷ 搬移 bytes |
-| 16 | 規劃 | 相同運算量下，重複使用同一工作集、循環多個工作集、以大 buffer 驅逐 | 冷熱 cache 差、eviction、writeback、L2 共用干擾 |
-| 17 | 規劃 | 固定 cache line 數，改每頁使用行數和 page stride，逐步增加頁數 | TLB hit / miss、page walk cycles。未建模頁表時跳過 |
-| 18 | 規劃 | workgroup shared memory 做 broadcast、連續、2ⁿ stride 與加一欄 padding | bank conflict、replay、每組完成時間 |
-| 19 | 規劃 | atomicAdd 到每 lane、每 wave、每組或全域共用位址。對照 shared 與 SSBO | atomics/cycle、重試、序列化時間、最終總和 |
-| 20 | 規劃 | 固定總算術量，掃每 workgroup 0 / 1 / 4 / 16 次 barrier，加入不等長工作 | barrier wait cycles、先到者空等、可發射 wave 數 |
-| 21 | 部分 | 相同三角形數，掃 list / strip、1 / 2 / 4 / 8 / 16 px，另加 indexed list | VS 工作量、post-transform cache 命中、setup triangles/cycle、實際覆蓋 |
-| 22 | 規劃 | 保持頂點數，掃 vertex stride、attribute 數、AoS / SoA、索引重用距離 | vertex fetch bytes、cache miss、VS 啟動間距 |
-| 23 | 規劃 | 分別製造背面、完全在視錐外、跨 clipping plane、退化及 subpixel 三角形 | 輸入、裁剪後、剔除、產生 fragment 的 primitive 數 |
-| 24 | 規劃 | 固定投影面積，改細長比、邊界相位與覆蓋密度 | quad 利用率、helper invocations、shaded / covered 比例 |
-| 25 | 部分 | 重疊圖層按近到遠、遠到近排序，掃 0 / 50 / 100% 遮擋，另測 discard 與寫 gl_FragDepth | early / late Z reject、PS 次數、depth bytes |
-| 26 | 部分 | RGBA8 / RGBA16F、blend、MSAA 1× / 4×，另加 1 / 2 / 4 個 MRT | color sample writes、讀改寫、resolve cycles、實際外存流量 |
+| 11 | 現有 | 同一份 GLSL 比較 FP16 / FP32 / INT32 與 FP+INT 混合，檢查實際 ISA | 指令吞吐、雙發射、型別轉換、硬體是否真的使用 FP16 |
+| 12 | 現有 | reciprocal、rsqrt、sin、exp2 分別跑單鏈與獨立鏈 | 特殊函數單元 busy、每次展開後的指令數、相依延遲 |
+| 13 | 現有 | 保持運算量，調整同時存活的值與每組 shared memory | registers/thread、spill bytes、active waves、資源限制點 |
+| 14 | 現有 | 等量分支工作，對照全 wave 同向、連續半數、奇偶 lane、固定亂數 | active lane 比例、分支重聚成本、每次有效輸出指令數 |
+| 15 | 現有 | 固定讀取量，掃 4 / 8 / 16 / 64 / 128 B stride 與 0 / 4 / 16 B 偏移 | requests、sectors/request、有效 bytes ÷ 搬移 bytes |
+| 16 | 現有 | 相同運算量下，重複使用同一工作集、循環多個工作集、以大 buffer 驅逐 | 冷熱 cache 差、eviction、writeback、L2 共用干擾 |
+| 17 | 現有 | 固定 cache line 數，改每頁使用行數和 page stride，逐步增加頁數 | TLB hit / miss、page walk cycles。未建模頁表時跳過 |
+| 18 | 現有 | workgroup shared memory 做 broadcast、連續、2ⁿ stride 與加一欄 padding | bank conflict、replay、每組完成時間 |
+| 19 | 現有 | atomicAdd 到每 lane、每 wave、每組或全域共用位址。對照 shared 與 SSBO | atomics/cycle、重試、序列化時間、最終總和 |
+| 20 | 現有 | 固定總算術量，掃每 workgroup 0 / 1 / 4 / 16 次 barrier，加入不等長工作 | barrier wait cycles、先到者空等、可發射 wave 數 |
+| 21 | 現有 | 相同三角形數，掃 list / strip、1 / 2 / 4 / 8 / 16 px，另加 indexed list | VS 工作量、post-transform cache 命中、setup triangles/cycle、實際覆蓋 |
+| 22 | 現有 | 保持頂點數，掃 vertex stride、attribute 數、AoS / SoA、索引重用距離 | vertex fetch bytes、cache miss、VS 啟動間距 |
+| 23 | 現有 | 分別製造背面、完全在視錐外、跨 clipping plane、退化及 subpixel 三角形 | 輸入、裁剪後、剔除、產生 fragment 的 primitive 數 |
+| 24 | 現有 | 固定投影面積，改細長比、邊界相位與覆蓋密度 | quad 利用率、helper invocations、shaded / covered 比例 |
+| 25 | 現有 | 重疊圖層按近到遠、遠到近排序，掃 0 / 50 / 100% 遮擋，另測 discard 與寫 gl_FragDepth | early / late Z reject、PS 次數、depth bytes |
+| 26 | 現有 | RGBA8 / RGBA16F、blend、MSAA 1× / 4×，另加 1 / 2 / 4 個 MRT | color sample writes、讀改寫、resolve cycles、實際外存流量 |
 | 27 | 現有 | texture 256² / 1024² / 4096²，nearest / linear，固定畫面與 samples/pixel | texture requests/cycle、filter taps、cache hits、紋理資料流量 |
-| 28 | 部分 | 對照固定步進取樣與用上一次取樣結果決定下一個座標的真相依鏈 | cycles/sample、未完成 texture requests、sampler stall |
-| 29 | 規劃 | 同一紋理比較相鄰、跨行、固定亂數 UV，再掃 mip level 與 trilinear | cache line 重用、taps/request、LOD 切換成本 |
+| 28 | 現有 | 對照固定步進取樣與用上一次取樣結果決定下一個座標的真相依鏈 | cycles/sample、未完成 texture requests、sampler stall |
+| 29 | 現有 | 同一紋理比較相鄰、跨行、固定亂數 UV，再掃 mip level 與 trilinear | cache line 重用、taps/request、LOD 切換成本 |
 
 ### P2　排程、同步與架構專項
 
@@ -146,9 +169,9 @@ python3 tools/p0.py --id 8 --id 9 --max-kib 1024 --run --verify --out checks
 **現有三項 rate 測試的注意事項**
 
 1. 錄製舊測項時加上 `--fixed-passes N` 跳過校正與 timestamp query。記錄實際 draw_calls，pixel 的 draw 次數為 N × layers。
-2. Triangle strip 目前換列時會跨回首欄。量 setup 前先統計跨列長三角形與實際覆蓋，必要時以 primitive restart 或分列 draw 對照。
-3. Pixel depth 開啟時，現有全螢幕幾何使用相同深度與 LESS_OR_EQUAL。要測 Early-Z，需另做受控的前後遮擋。MSAA 同時記 pixel、sample、PS invocation 三個分母。
-4. 目前 `shaders/tex.frag` 的取樣座標只加固定偏移。樣本累加有資料相依，下一次讀取的地址可以提早計算。第 28 項要確認編譯後 ISA 的下次地址真的使用上一次取樣值。
+2. 舊版 triangle strip 換列時會跨回首欄。第 21 項每格用 primitive restart 分開，三種拓撲各畫 512 個三角形。
+3. Pixel depth 開啟時，現有全螢幕幾何使用相同深度與 LESS_OR_EQUAL。第 25 項用兩個深度與 scissor 控制遮擋範圍，discard 變體只保留近層的一半像素。MSAA 同時記 pixel、sample、PS invocation 三個分母。
+4. 目前 `shaders/tex.frag` 的取樣座標只加固定偏移。樣本累加有資料相依，下一次讀取的地址可以提早計算。第 28 項的 `28-dependent` 用上一筆取樣的 RG 決定下次地址，與 `28-fixed` 對照時再檢查編譯後 ISA。
 
 ## 4. Counter 與結果格式
 

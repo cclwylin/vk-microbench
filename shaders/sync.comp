@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x_id=0) in;
+layout(constant_id=1) const uint barriers=0u;
+layout(constant_id=2) const uint skew=0u;
+layout(set=0,binding=0,std430) writeonly buffer Out {uint outval[];};
+void main(){
+  uint id=gl_GlobalInvocationID.x;
+  uint n=skew==0u?64u:(gl_LocalInvocationIndex<32u?32u:96u);
+  uint steps=n/max(barriers,1u);
+  uint v=id;
+  for(uint block=0u;block<max(barriers,1u);block++){
+    for(uint j=0u;j<steps;j++) v=v*1664525u+1013904223u;
+    if(barriers!=0u) barrier();
+  }
+  outval[id]=v;
+}

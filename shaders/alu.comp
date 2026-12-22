@@ -1,0 +1,42 @@
+#version 450
+#ifdef HALF
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+layout(local_size_x_id=0) in;
+layout(constant_id=1) const uint op=0u;
+layout(constant_id=2) const uint chains=1u;
+layout(set=0,binding=0,std430) writeonly buffer Out {uint outval[];};
+
+float special(float x) {
+  if(op==4u) return 1.0/(x+1.0);
+  if(op==5u) return inversesqrt(x+1.0);
+  if(op==6u) return sin(0.5*x+0.5);
+  return exp2(-x);
+}
+
+void main(){
+  uint id=gl_GlobalInvocationID.x;
+  float a=float(1u+(id&255u))/256.0;
+#ifdef HALF
+  float16_t h=float16_t(a);
+  for(uint i=0u;i<64u;i++) h=fma(h,float16_t(0.984375),float16_t(0.03125));
+  outval[id]=floatBitsToUint(float(h));
+#else
+  uint n=id;
+  if(op<=3u){
+    // One chain of 64 ops or two independent chains of 32 ops.
+    for(uint i=0u;i<(op==3u?32u:64u);i++){
+      if(op!=2u) a=fma(a,0.984375,0.03125);
+      if(op>=2u) n=n*1664525u+1013904223u;
+    }
+    outval[id]=op==2u?n:floatBitsToUint(a)^(op==3u?n:0u);
+  }else{
+    float b=a+0.25,c=a+0.5,d=a+0.75;
+    for(uint i=0u;i<64u/chains;i++){
+      a=special(a);
+      if(chains==4u){ b=special(b); c=special(c); d=special(d); }
+    }
+    outval[id]=floatBitsToUint(chains==4u?(a+b)+(c+d):a);
+  }
+#endif
+}

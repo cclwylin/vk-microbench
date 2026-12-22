@@ -18,5 +18,7 @@ if(BUILD_TESTING)
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     add_test(NAME simulator-baselines COMMAND ${Python3_EXECUTABLE}
              ${CMAKE_CURRENT_SOURCE_DIR}/tests/baselines.py $<TARGET_FILE:vk-microbench>)
+    add_test(NAME simulator-p1 COMMAND ${Python3_EXECUTABLE}
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/p1_cases.py $<TARGET_FILE:vk-microbench>)
   endif()
 endif()

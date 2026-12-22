@@ -1,0 +1,23 @@
+#version 450
+layout(local_size_x_id=0) in;
+layout(constant_id=1) const uint kind=15u;
+layout(constant_id=2) const uint a=1u;
+layout(constant_id=3) const uint b=0u;
+layout(set=0,binding=0,std430) writeonly buffer Out {uint outval[];};
+layout(set=0,binding=1,std430) readonly volatile buffer In {uint data[];};
+void main(){
+  uint id=gl_GlobalInvocationID.x;
+  if(kind==15u) outval[id]=data[id*a+b];
+  else if(kind==16u){
+    uint sum=0u;
+    for(uint i=0u;i<256u;i++){
+      // One 32 KiB plane, a rotating set, or a large sweep then revisit plane 0.
+      uint plane=(i==255u && a==256u)?0u:i%a;
+      sum+=data[id+8192u*plane];
+    }
+    outval[id]=sum;
+  }else{
+    // a lines per page, b pages between starts. 4 KiB pages and 64 B lines.
+    outval[id]=data[(id/a)*b*1024u+(id%a)*16u];
+  }
+}

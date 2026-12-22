@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include "shaders_spv.h"
+#include "p1_graphics_spv.h"
 
 #define VK_CHECK(x) do{ VkResult r=(x); if(r!=VK_SUCCESS){ \
   fprintf(stderr,"Vulkan error %d at %s:%d\n",(int)r,__FILE__,__LINE__); exit(1);} }while(0)
@@ -39,6 +40,7 @@ static void usage(){
 "vk-microbench - offscreen rates and fixed simulator workloads\n"
 "Usage: vk-microbench [options]\n"
 "  --test triangle|pixel|texel|all|overlap   (default all: three rate tests)\n"
+"  --test p1 --op NAME   use --list-p1 for all presets, --wave-size 4/8/16/32/64\n"
 "  --test command|stage|fma|memory   (one fixed simulator workload)\n"
 "  --fixed-passes N      rate tests: one recording, no timing/calibration\n"
 "  --no-sweep            run single config from flags below\n"
@@ -130,11 +132,11 @@ static Buffer uploadBuffer(const void*data,VkDeviceSize size,VkBufferUsageFlags 
 struct Image{ VkImage img=VK_NULL_HANDLE; VkDeviceMemory mem=VK_NULL_HANDLE; VkImageView view=VK_NULL_HANDLE; };
 static Image makeImage(uint32_t w,uint32_t h,VkFormat fmt,VkImageUsageFlags usage,
                        VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT,
-                       VkImageAspectFlags aspect=VK_IMAGE_ASPECT_COLOR_BIT){
+                       VkImageAspectFlags aspect=VK_IMAGE_ASPECT_COLOR_BIT,uint32_t levels=1){
   Image im;
   VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   ci.imageType=VK_IMAGE_TYPE_2D; ci.format=fmt; ci.extent={w,h,1};
-  ci.mipLevels=1; ci.arrayLayers=1; ci.samples=samples;
+  ci.mipLevels=levels; ci.arrayLayers=1; ci.samples=samples;
   ci.tiling=VK_IMAGE_TILING_OPTIMAL; ci.usage=usage;
   ci.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
   VK_CHECK(vkCreateImage(C.dev,&ci,nullptr,&im.img));
@@ -146,7 +148,7 @@ static Image makeImage(uint32_t w,uint32_t h,VkFormat fmt,VkImageUsageFlags usag
   VK_CHECK(vkBindImageMemory(C.dev,im.img,im.mem,0));
   VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
   vi.image=im.img; vi.viewType=VK_IMAGE_VIEW_TYPE_2D; vi.format=fmt;
-  vi.subresourceRange={aspect,0,1,0,1};
+  vi.subresourceRange={aspect,0,levels,0,1};
   VK_CHECK(vkCreateImageView(C.dev,&vi,nullptr,&im.view));
   return im;
 }
@@ -183,25 +185,34 @@ static std::vector<Result> results;
 // Render target bundle: color (+resolve if MSAA) (+depth), renderpass, framebuffer.
 struct Target{
   uint32_t w,h; VkFormat fmt; VkSampleCountFlagBits samples;
-  Image color, resolve, depthImg;
+  Image color[4],resolve[4],depthImg;
+  uint32_t count;
+  Image& output(uint32_t index){return resolve[index].img?resolve[index]:color[index];}
   VkRenderPass rp; VkFramebuffer fb;
-  Target(uint32_t w_,uint32_t h_,VkFormat f,uint32_t msaa,bool depth):w(w_),h(h_),fmt(f){
+  Target(uint32_t w_,uint32_t h_,VkFormat f,uint32_t msaa,bool depth,
+         uint32_t colors=1,bool clear=false,bool readback=false):w(w_),h(h_),fmt(f),count(colors){
     samples=sampleCount(msaa);
-    color=makeImage(w,h,fmt,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,samples);
+    VkImageUsageFlags usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if(readback) usage|=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     std::vector<VkAttachmentDescription> atts;
     VkAttachmentDescription ca{}; ca.format=fmt; ca.samples=samples;
-    ca.loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE; ca.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
+    ca.loadOp=clear?VK_ATTACHMENT_LOAD_OP_CLEAR:VK_ATTACHMENT_LOAD_OP_DONT_CARE; ca.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
     ca.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE; ca.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
     ca.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED; ca.finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    atts.push_back(ca);
-    VkAttachmentReference colorRef{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    VkAttachmentReference resolveRef{VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    std::vector<VkImageView> views;
+    VkAttachmentReference colorRef[4]{},resolveRef[4]{};
     VkAttachmentReference depthRef{VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-    std::vector<VkImageView> views{color.view};
-    if(msaa>1){
-      resolve=makeImage(w,h,fmt,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-      VkAttachmentDescription ra=ca; ra.samples=VK_SAMPLE_COUNT_1_BIT;
-      atts.push_back(ra); resolveRef.attachment=(uint32_t)atts.size()-1; views.push_back(resolve.view);
+    for(uint32_t i=0;i<count;i++){
+      color[i]=makeImage(w,h,fmt,msaa>1?VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT):usage,samples);
+      colorRef[i]={uint32_t(atts.size()),VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+      atts.push_back(ca); views.push_back(color[i].view);
+    }
+    if(msaa>1) for(uint32_t i=0;i<count;i++){
+      resolve[i]=makeImage(w,h,fmt,usage);
+      VkAttachmentDescription ra=ca;
+      ra.samples=VK_SAMPLE_COUNT_1_BIT; ra.loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      resolveRef[i]={uint32_t(atts.size()),VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+      atts.push_back(ra); views.push_back(resolve[i].view);
     }
     if(depth){
       VkFormat df=VK_FORMAT_D32_SFLOAT;
@@ -215,8 +226,8 @@ struct Target{
       atts.push_back(da); depthRef.attachment=(uint32_t)atts.size()-1; views.push_back(depthImg.view);
     }
     VkSubpassDescription sp{}; sp.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;
-    sp.colorAttachmentCount=1; sp.pColorAttachments=&colorRef;
-    sp.pResolveAttachments=(msaa>1?&resolveRef:nullptr);
+    sp.colorAttachmentCount=count; sp.pColorAttachments=colorRef;
+    sp.pResolveAttachments=(msaa>1?resolveRef:nullptr);
     sp.pDepthStencilAttachment=(depth?&depthRef:nullptr);
     VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     rpi.attachmentCount=(uint32_t)atts.size(); rpi.pAttachments=atts.data();
@@ -229,14 +240,16 @@ struct Target{
   }
   ~Target(){
     vkDestroyFramebuffer(C.dev,fb,nullptr); vkDestroyRenderPass(C.dev,rp,nullptr);
-    freeImage(color); freeImage(resolve); freeImage(depthImg);
+    for(uint32_t i=0;i<count;i++){ freeImage(color[i]); freeImage(resolve[i]); }
+    freeImage(depthImg);
   }
   void begin(VkCommandBuffer cb){
-    VkClearValue clears[3]{};
-    if(depthImg.img) clears[resolve.img?2:1].depthStencil={1.0f,0};
+    VkClearValue clears[9]{};
+    uint32_t clearCount=count*(resolve[0].img?2:1);
+    if(depthImg.img) clears[clearCount++].depthStencil={1.0f,0};
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     bi.renderPass=rp; bi.framebuffer=fb; bi.renderArea={{0,0},{w,h}};
-    bi.clearValueCount=3; bi.pClearValues=clears;
+    bi.clearValueCount=clearCount; bi.pClearValues=clears;
     vkCmdBeginRenderPass(cb,&bi,VK_SUBPASS_CONTENTS_INLINE);
     VkViewport vp{0,0,(float)w,(float)h,0,1}; vkCmdSetViewport(cb,0,1,&vp);
     VkRect2D sc{{0,0},{w,h}}; vkCmdSetScissor(cb,0,1,&sc);
@@ -247,7 +260,9 @@ struct PipeCfg{
   VkShaderModule vs, fs;
   VkPrimitiveTopology topo=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
   bool vertexInput=false;         // vec2 attribute at location 0
-  bool blend=false, depthTest=false;
+  bool blend=false, depthTest=false, cull=false, restart=false;
+  uint32_t colors=1;
+  const VkPipelineVertexInputStateCreateInfo* vertexLayout=nullptr;
   VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT;
   VkDescriptorSetLayout dsl=VK_NULL_HANDLE;
   uint32_t pushBytes=16;
@@ -273,11 +288,11 @@ static Pipeline makePipeline(VkRenderPass rp,const PipeCfg&cfg){
   if(cfg.vertexInput){ vi.vertexBindingDescriptionCount=1; vi.pVertexBindingDescriptions=&bind;
     vi.vertexAttributeDescriptionCount=1; vi.pVertexAttributeDescriptions=&attr; }
   VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-  ia.topology=cfg.topo;
+  ia.topology=cfg.topo; ia.primitiveRestartEnable=cfg.restart;
   VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
   vp.viewportCount=1; vp.scissorCount=1;
   VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-  rs.polygonMode=VK_POLYGON_MODE_FILL; rs.cullMode=VK_CULL_MODE_NONE;
+  rs.polygonMode=VK_POLYGON_MODE_FILL; rs.cullMode=cfg.cull?VK_CULL_MODE_BACK_BIT:VK_CULL_MODE_NONE;
   rs.frontFace=VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth=1.0f;
   VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
   ms.rasterizationSamples=cfg.samples;
@@ -294,13 +309,14 @@ static Pipeline makePipeline(VkRenderPass rp,const PipeCfg&cfg){
   ba.colorWriteMask=VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT|
                     VK_COLOR_COMPONENT_B_BIT|VK_COLOR_COMPONENT_A_BIT;
   VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-  cb.attachmentCount=1; cb.pAttachments=&ba;
+  VkPipelineColorBlendAttachmentState attachments[4]={ba,ba,ba,ba};
+  cb.attachmentCount=cfg.colors; cb.pAttachments=attachments;
   VkDynamicState dyn[]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};
   VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
   dy.dynamicStateCount=2; dy.pDynamicStates=dyn;
 
   VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-  ci.stageCount=2; ci.pStages=stages; ci.pVertexInputState=&vi;
+  ci.stageCount=2; ci.pStages=stages; ci.pVertexInputState=cfg.vertexLayout?cfg.vertexLayout:&vi;
   ci.pInputAssemblyState=&ia; ci.pViewportState=&vp; ci.pRasterizationState=&rs;
   ci.pMultisampleState=&ms; ci.pDepthStencilState=&ds; ci.pColorBlendState=&cb;
   ci.pDynamicState=&dy; ci.layout=P.layout; ci.renderPass=rp; ci.subpass=0;
@@ -447,15 +463,33 @@ static void benchPixel(uint32_t w,uint32_t h,uint32_t layers,VkFormat fmt,
 }
 
 // ---- Texel fill rate -----------------------------------------------------
-// Fullscreen quad, FS does `samples` dependent textureLod per pixel.
-static void benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texSize,
-                       const std::string&filter,float aniso){
+// Fullscreen triangle with fixed-step or P1 sampling patterns.
+struct Sampling {
+  int32_t pattern=0;
+  float lod=0;
+  bool trilinear=false;
+  bool (*verify)(Target&,const std::vector<uint8_t>&,uint32_t)=nullptr;
+};
+static bool benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texSize,
+                       const std::string&filter,float aniso,const Sampling* extra=nullptr){
   // texture with pseudo-random data (avoid compression / constant folding)
-  std::vector<uint8_t> tex((size_t)texSize*texSize*4);
+  uint32_t levels=extra?4:1;
+  std::vector<VkBufferImageCopy> regions(levels);
+  size_t bytes=0;
+  for(uint32_t l=0;l<levels;l++){
+    auto& region=regions[l];
+    region.bufferOffset=bytes;
+    region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,l,0,1};
+    region.imageExtent={texSize>>l,texSize>>l,1};
+    bytes+=size_t(texSize>>l)*(texSize>>l)*4;
+  }
+  std::vector<uint8_t> tex(bytes);
   uint32_t seed=0x12345678;
   for(auto&b:tex){ seed=seed*1664525+1013904223; b=(uint8_t)(seed>>24); }
+  if(extra) for(size_t i=3;i<tex.size();i+=4) tex[i]=255;
   Image img=makeImage(texSize,texSize,VK_FORMAT_R8G8B8A8_UNORM,
-                      VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                      VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                      VK_SAMPLE_COUNT_1_BIT,VK_IMAGE_ASPECT_COLOR_BIT,levels);
   Buffer stg=makeBuffer(tex.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   void*p; VK_CHECK(vkMapMemory(C.dev,stg.mem,0,tex.size(),0,&p));
@@ -465,13 +499,11 @@ static void benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texS
     VkImageMemoryBarrier bar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     bar.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED; bar.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     bar.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED; bar.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
-    bar.image=img.img; bar.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    bar.image=img.img; bar.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,levels,0,1};
     bar.srcAccessMask=0; bar.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
     vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0,0,nullptr,0,nullptr,1,&bar);
-    VkBufferImageCopy cp{}; cp.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
-    cp.imageExtent={texSize,texSize,1};
-    vkCmdCopyBufferToImage(cb,stg.buf,img.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&cp);
+    vkCmdCopyBufferToImage(cb,stg.buf,img.img,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,levels,regions.data());
     bar.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     bar.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     bar.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; bar.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
@@ -483,10 +515,10 @@ static void benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texS
 
   VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
   sci.magFilter=sci.minFilter=(filter=="nearest"?VK_FILTER_NEAREST:VK_FILTER_LINEAR);
-  sci.mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST;
+  sci.mipmapMode=extra && extra->trilinear?VK_SAMPLER_MIPMAP_MODE_LINEAR:VK_SAMPLER_MIPMAP_MODE_NEAREST;
   sci.addressModeU=sci.addressModeV=sci.addressModeW=VK_SAMPLER_ADDRESS_MODE_REPEAT;
   sci.anisotropyEnable=aniso>1.0f; sci.maxAnisotropy=aniso;
-  sci.maxLod=0;
+  sci.maxLod=float(levels-1);
   VkSampler sampler; VK_CHECK(vkCreateSampler(C.dev,&sci,nullptr,&sampler));
 
   VkDescriptorSetLayoutBinding bind{0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,
@@ -507,42 +539,57 @@ static void benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texS
   wr.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr.pImageInfo=&dii;
   vkUpdateDescriptorSets(C.dev,1,&wr,0,nullptr);
 
-  Target target(w,h,VK_FORMAT_R8G8B8A8_UNORM,1,false);
+  Target target(w,h,VK_FORMAT_R8G8B8A8_UNORM,1,false,1,extra!=nullptr,extra && extra->verify);
   VkShaderModule vs=shader(kQuadVert,sizeof(kQuadVert)/4);
-  VkShaderModule fs=shader(kTexFrag,sizeof(kTexFrag)/4);
-  PipeCfg cfg; cfg.vs=vs; cfg.fs=fs; cfg.dsl=dsl; cfg.pushBytes=8;
+  VkShaderModule fs=extra?shader(kSampling,sizeof(kSampling)/4):shader(kTexFrag,sizeof(kTexFrag)/4);
+  PipeCfg cfg; cfg.vs=vs; cfg.fs=fs; cfg.dsl=dsl; cfg.pushBytes=extra?16:8;
   Pipeline P=makePipeline(target.rp,cfg);
-  struct{int32_t samples; float step;} pc{(int32_t)samplesPerPx,1.0f/texSize};
-  uint32_t draws=1;
-  double msPer=calibrateAndMeasure([&](VkCommandBuffer cb,uint32_t n){
+  struct{int32_t samples; float step; int32_t pattern; float lod;} pc{
+    (int32_t)samplesPerPx,1.0f/texSize,extra?extra->pattern:0,extra?extra->lod:0.f};
+  auto draw=[&](VkCommandBuffer cb,uint32_t n){
     target.begin(cb);
     vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,P.pipe);
     vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,P.layout,0,1,&dset,0,nullptr);
-    vkCmdPushConstants(cb,P.layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,8,&pc);
+    vkCmdPushConstants(cb,P.layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,cfg.pushBytes,&pc);
     for(uint32_t i=0;i<n;i++) vkCmdDraw(cb,3,1,0,0);
     vkCmdEndRenderPass(cb);
-  },draws);
-  double texels=(double)w*h*samplesPerPx;
-  double gtex=O.fixedPasses?0:texels/(msPer*1e6);
-  char buf[256];
-  snprintf(buf,sizeof(buf),"%ux%u samples/px=%u tex=%ux%u filter=%s aniso=%.0f draws=%u",
-           w,h,samplesPerPx,texSize,texSize,filter.c_str(),aniso,draws);
-  results.push_back({"texel",buf,gtex,"Gtexel/s",msPer,texels});
-  if(O.fixedPasses) printf("trace texel %s\n",buf);
-  else printf("texel     %-64s %10.2f Gtexel/s (%.3f ms/pass)\n",buf,gtex,msPer);
+  };
+  if(extra){
+    auto cb=beginCmd();
+    draw(cb,1);
+    submitWait(cb);
+  }else{
+    uint32_t draws=1;
+    double msPer=calibrateAndMeasure(draw,draws);
+    double texels=(double)w*h*samplesPerPx;
+    double gtex=O.fixedPasses?0:texels/(msPer*1e6);
+    char buf[256];
+    snprintf(buf,sizeof(buf),"%ux%u samples/px=%u tex=%ux%u filter=%s aniso=%.0f draws=%u",
+             w,h,samplesPerPx,texSize,texSize,filter.c_str(),aniso,draws);
+    results.push_back({"texel",buf,gtex,"Gtexel/s",msPer,texels});
+    if(O.fixedPasses) printf("trace texel %s\n",buf);
+    else printf("texel     %-64s %10.2f Gtexel/s (%.3f ms/pass)\n",buf,gtex,msPer);
+  }
   freePipeline(P); vkDestroyShaderModule(C.dev,vs,nullptr); vkDestroyShaderModule(C.dev,fs,nullptr);
   vkDestroyDescriptorPool(C.dev,dpool,nullptr);
   vkDestroyDescriptorSetLayout(C.dev,dsl,nullptr);
   vkDestroySampler(C.dev,sampler,nullptr); freeImage(img);
+  return !extra || !extra->verify || extra->verify(target,tex,texSize);
 }
 
 #include "overlap.h"
 #include "baseline.h"
+#include "p1.h"
+#include "p1_graphics.h"
 
 int main(int argc,char**argv){
-  bool listDevices=false;
+  bool listDevices=false,waveSet=false;
+  std::string presetOverride;
   for(int i=1;i<argc;i++){
-    std::string v;
+    std::string v,flag=argv[i];
+    flag=flag.substr(0,flag.find('='));
+    if(flag!="--test" && flag!="--device" && flag!="--op" && flag!="--verify" &&
+       flag!="--wave-size" && flag!="--json") presetOverride=flag;
     if(argVal(argc,argv,i,"--test",v)) O.test=v;
     else if(argVal(argc,argv,i,"--json",v)) O.json=v;
     else if(argVal(argc,argv,i,"--device",v)) O.device=atoi(v.c_str());
@@ -568,6 +615,14 @@ int main(int argc,char**argv){
     else if(argVal(argc,argv,i,"--cs-order",v)) O.csOrder=v;
     else if(argVal(argc,argv,i,"--overlap-mode",v)) O.overlapMode=v;
     else if(argVal(argc,argv,i,"--fixed-passes",v)) O.fixedPasses=overlap::number("--fixed-passes",v,1,1000000);
+    else if(!strcmp(argv[i],"--list-p1")){
+      for(auto& c:p1::cases()) printf("%s\n",c.name.c_str());
+      return 0;
+    }
+    else if(argVal(argc,argv,i,"--wave-size",v)){
+      waveSet=true;
+      p1::wave=overlap::number("--wave-size",v,4,64);
+    }
     else if(baseline::parse(argc,argv,i)) continue;
     else if(!strcmp(argv[i],"--no-sweep")) O.sweep=false;
     else if(!strcmp(argv[i],"--list-devices")) listDevices=true;
@@ -576,7 +631,16 @@ int main(int argc,char**argv){
   }
 
   bool doOverlap=O.test=="overlap";
-  bool doBaseline=baseline::isTest();
+  bool doP1=O.test=="p1";
+  if(doP1 && !presetOverride.empty()){
+    fprintf(stderr,"P1 uses fixed presets, remove %s\n",presetOverride.c_str()); return 1;
+  }
+  if(doP1 && !p1::select()) return 1;
+  if(waveSet && p1::selected.id!=14 && p1::selected.id!=19){
+    fprintf(stderr,"--wave-size requires P1 topic 14 or 19\n"); return 1;
+  }
+  if(p1::wave&(p1::wave-1)){fprintf(stderr,"--wave-size must be a power of two\n");return 1;}
+  bool doBaseline=baseline::isTest() || doP1;
   bool rate=O.test=="all" || O.test=="triangle" || O.test=="pixel" || O.test=="texel";
   if(!rate && !doOverlap && !doBaseline){ fprintf(stderr,"unknown --test\n"); return 1; }
   if(O.fixedPasses && (!rate || !O.layers || O.fixedPasses>UINT32_MAX/O.layers)){
@@ -585,7 +649,7 @@ int main(int argc,char**argv){
   if(!doBaseline && !baseline::opt.options.empty()){
     fprintf(stderr,"this option requires a baseline test\n"); return 1;
   }
-  if(doBaseline && !baseline::validate()) return 1;
+  if(doBaseline && !doP1 && !baseline::validate()) return 1;
   bool sampleClock=doOverlap && O.overlapMode=="clock";
   if(doOverlap && !sampleClock && O.overlapMode!="trace" && O.overlapMode!="serial"){
     fprintf(stderr,"--overlap-mode expects trace, serial or clock\n"); return 1;
@@ -594,7 +658,7 @@ int main(int argc,char**argv){
     fprintf(stderr,"expected positive --repeats and --cs-order before|after\n"); return 1;
   }
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-  app.pApplicationName="vk-microbench"; app.apiVersion=VK_API_VERSION_1_0;
+  app.pApplicationName="vk-microbench"; app.apiVersion=p1::half()?VK_API_VERSION_1_2:VK_API_VERSION_1_0;
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   ici.pApplicationInfo=&app;
   const char* featuresExt=VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
@@ -638,7 +702,7 @@ int main(int argc,char**argv){
   std::vector<VkQueueFamilyProperties> qfs(nq);
   vkGetPhysicalDeviceQueueFamilyProperties(C.phys,&nq,qfs.data());
   C.qfam=UINT32_MAX;
-  VkQueueFlags required=baseline::compute()?VK_QUEUE_COMPUTE_BIT:VK_QUEUE_GRAPHICS_BIT;
+  VkQueueFlags required=(baseline::compute() || (doP1 && p1::selected.id<=20))?VK_QUEUE_COMPUTE_BIT:VK_QUEUE_GRAPHICS_BIT;
   if(doOverlap) required|=VK_QUEUE_COMPUTE_BIT;
   for(uint32_t i=0;i<nq;i++) if((qfs[i].queueFlags&required)==required){ C.qfam=i; break; }
   if(C.qfam==UINT32_MAX){
@@ -665,13 +729,26 @@ int main(int argc,char**argv){
     dci.enabledExtensionCount=1; dci.ppEnabledExtensionNames=&clockExt;
     dci.pNext=&clockFeatures;
   }
+  VkPhysicalDeviceShaderFloat16Int8Features fp16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+  if(p1::half()){
+    VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    supported.pNext=&fp16;
+    if(C.props.apiVersion>=VK_API_VERSION_1_2) vkGetPhysicalDeviceFeatures2(C.phys,&supported);
+    if(!fp16.shaderFloat16){
+      fprintf(stderr,"SKIP: 11-fp16 needs Vulkan 1.2 and shaderFloat16\n");
+      vkDestroyInstance(C.inst,nullptr);
+      return 77;
+    }
+    fp16.shaderInt8=VK_FALSE;
+    dci.pNext=&fp16;
+  }
   VK_CHECK(vkCreateDevice(C.phys,&dci,nullptr,&C.dev));
   vkGetDeviceQueue(C.dev,C.qfam,0,&C.queue);
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   pci.queueFamilyIndex=C.qfam; pci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   VK_CHECK(vkCreateCommandPool(C.dev,&pci,nullptr,&C.pool));
   if(doOverlap || doBaseline){
-    bool ok=doOverlap?overlap::run():baseline::run();
+    bool ok=doOverlap?overlap::run():doP1?p1::run():baseline::run();
     vkDestroyCommandPool(C.dev,C.pool,nullptr);
     vkDestroyDevice(C.dev,nullptr);
     vkDestroyInstance(C.inst,nullptr);

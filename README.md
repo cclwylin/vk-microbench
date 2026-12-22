@@ -1,6 +1,6 @@
 # vk-microbench
 
-Vulkan 1.0 offscreen micro-benchmarks. The default sweep measures three rates:
+Offscreen Vulkan micro-benchmarks (Vulkan 1.0 except the optional P1 FP16 case). The default sweep measures three rates:
 
 - **triangle rate** (Mtri/s): tiny triangles on a grid, trivial shaders,
   no depth/blend. Sweep: topology `list` (3 verts/tri) vs `strip`
@@ -144,6 +144,51 @@ Device tests need an executing Vulkan implementation and Python 3.8+.
 Leave the option off for CPU-only interval and CSV tests. For synchronization
 checks enable `VK_LAYER_KHRONOS_validation` and set
 `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`.
+
+## P1 simulator workloads
+
+The [P1 plan](plan.md#p1-執行入口) covers 19 topics with **196 fixed cases**.
+The binary owns the catalog. Listing it works without a Vulkan device.
+The Python runner uses the same binary for listing and running cases.
+
+```sh
+./build/vk-microbench --list-p1
+./build/vk-microbench --test p1 --op 28-dependent --json dependent.json
+python3 tools/p1.py --id 14 --id 19 --wave-size 16
+python3 tools/p1.py --run --out p1-captures
+python3 tools/p1.py --run --verify --require-all --out p1-checks
+```
+
+| Topics | Cases | What varies |
+|---|---:|---|
+| 11–14 | 25 | FP16/FP32/INT32 mix, special function chains, live vectors, shared allocation, branch masks |
+| 15–20 | 50 | Stride, alignment, working set reuse, page spacing, shared banks, atomic contention, barriers |
+| 21–24 | 53 | Primitive topology and size, vertex layout and index reuse, clipping, culling, triangle shape |
+| 25–26 | 42 | Depth order, occluder coverage, discard, fragment depth, MRT, format, blend, MSAA |
+| 27–29 | 26 | Texture size, filtering, dependent UVs, traversal pattern and mip levels |
+
+Each process submits one workload without warmup, calibration, timestamps
+or shader clocks. For simulator captures, omit `--verify` and use the JSON
+`workload_submit` index (zero-based) to separate uploads from the workload.
+The runner writes manifests to `--out` and refuses to overwrite an existing
+manifest. Use an external capture tool and obtain cycles from the simulator.
+
+For functional tests, `--verify` adds readback after the workload. Compute
+outputs are checked against CPU references. Graphics checks cover pixel
+coverage, attachment values including MSAA resolves, and a grid of texture
+samples against a CPU sampler. A successful check sets `verified` to true.
+Without readback it is null. Both modes leave `results` empty.
+
+- `--wave-size` sets the logical group for masks and atomic addresses in
+  topics 14 and 19 (default 32). It does not set the device subgroup size.
+- `11-fp16` requires Vulkan 1.2 with `shaderFloat16`. The binary returns 77
+  for an unsupported device. The runner reports the skip and fails on it
+  with `--require-all`. No FP32 substitution is made.
+- The full set includes a 64 MiB storage buffer, 4096² textures and four
+  simultaneous 4× MSAA color attachments. For smaller devices select topics
+  with repeated `--id` flags or run individual presets with `--op`.
+- Inspect the generated ISA and simulator counters to confirm actual register
+  use, branch execution, eviction and hardware instruction selection.
 
 ## Cross-frame overlap
 

@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x_id=0) in;
+layout(constant_id=1) const uint pattern=0u;
+layout(constant_id=2) const uint wave=32u;
+layout(set=0,binding=0,std430) writeonly buffer Out {uint outval[];};
+void main(){
+  uint id=gl_GlobalInvocationID.x;
+  uint lane=id%wave;
+  bool choose=pattern==0u ? (id/wave)%2u==0u :
+              pattern==1u ? lane<wave/2u :
+              pattern==2u ? (lane&1u)==0u : ((id*2654435761u)^(id*780291637u))<0x80000000u;
+  uint v=id;
+  if(choose){
+    for(uint i=0u;i<64u;i++) v=v*1664525u+1013904223u;
+  }else{
+    for(uint i=0u;i<64u;i++) v=(v+17u)*22695477u;
+  }
+  outval[id]=v;
+}

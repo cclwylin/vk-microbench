@@ -34,3 +34,12 @@ generate baseline_spv.h "kPassFrag stage.frag -Os" "kHeavyFrag stage.frag -DHEAV
   "kMinimalComp baseline.comp -DMINIMAL -Os" "kFmaComp baseline.comp -Os" \
   "kChaseComp memory.comp -DCHASE -Os" "kReadComp memory.comp -DREAD -Os" \
   "kWriteComp memory.comp -DWRITE -Os" "kCopyComp memory.comp -Os"
+generate p1_compute_spv.h "kAlu alu.comp -Os" "kHalf alu.comp -DHALF -Os" \
+  "kPressure pressure.comp -Os" "kBranch branch.comp -Os" "kAccess access.comp -Os" \
+  "kShared shared.comp -Os" "kAtomic atomic.comp -Os" "kLocalAtomic atomic.comp -DSHARED -Os" \
+  "kSync sync.comp -Os"
+generate p1_graphics_spv.h "kFetch1 fetch.vert -DATTR=1 -Os" "kFetch2 fetch.vert -DATTR=2 -Os" \
+  "kFetch4 fetch.vert -DATTR=4 -Os" "kLayers layers.vert -Os" "kLayer1 layers.frag -DMRT=1 -Os" \
+  "kLayer2 layers.frag -DMRT=2 -Os" "kLayer4 layers.frag -DMRT=4 -Os" \
+  "kKill layers.frag -DMRT=1 -DKILL -Os" "kDepth layers.frag -DMRT=1 -DDEPTH -Os" \
+  "kSampling sampling.frag -Os"
