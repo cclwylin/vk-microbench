@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(vk-microbench CXX)
+set(CMAKE_CXX_STANDARD 17)
+find_package(Vulkan REQUIRED)
+add_executable(vk-microbench main.cpp)
+target_link_libraries(vk-microbench Vulkan::Vulkan)
