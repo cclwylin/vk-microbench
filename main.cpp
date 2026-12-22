@@ -21,7 +21,7 @@ struct Options{
   double targetMs=200.0;
   uint32_t triangles=1000000, width=1920, height=1080, layers=16;
   uint32_t triSize=2, triRT=1024, msaa=1, samples=16, texSize=1024;
-  uint32_t frames=2, iterations=128;
+  uint32_t frames=2, iterations=128, fixedPasses=0;
   std::string csOrder="after", overlapMode="trace";
   float aniso=1.0f;
   bool depth=false, blend=false, sweep=true;
@@ -36,9 +36,11 @@ static bool argVal(int argc,char**argv,int&i,const char*name,std::string&out){
 }
 static void usage(){
   printf(
-"vk-microbench - triangle / pixel fill / texel fill micro-benchmark\n"
+"vk-microbench - offscreen rates and fixed simulator workloads\n"
 "Usage: vk-microbench [options]\n"
 "  --test triangle|pixel|texel|all|overlap   (default all: three rate tests)\n"
+"  --test command|stage|fma|memory   (one fixed simulator workload)\n"
+"  --fixed-passes N      rate tests: one recording, no timing/calibration\n"
 "  --no-sweep            run single config from flags below\n"
 "  --device N            physical device index (see --list-devices)\n"
 "  --list-devices\n"
@@ -50,6 +52,13 @@ static void usage(){
 "          --msaa 1|2|4|8 --depth on|off --blend on|off\n"
 "Texel:    --samples N (per pixel) --tex-size PX --filter nearest|linear\n"
 "          --aniso F (1=off)  plus pixel width/height/format/msaa\n"
+"Command:  --op empty|draw-zero|draw-min|draw-split|dispatch-zero|dispatch-min|dispatch-split\n"
+"          --commands N (default 1), --groups N for dispatch-split\n"
+"Stage:    --op vs|ps|cs --iterations N (default 128)\n"
+"FMA:      --iterations N --chains 1|2|4|8 (total scalar FMA/thread, default 128)\n"
+"Compute:  --groups N --local-size N (default 64 each) --verify for output checks\n"
+"Memory:   --op chase|read|write|copy --kib N (power of two, default 64)\n"
+"          --steps N for chase, --requests 1|4|16 and --local-size N for streams\n"
 "Overlap:  --frames 2..8 (default 2) --iterations 1..4096 (default 128)\n"
 "          --cs-order before|after (relative to graphics, default after)\n"
 "          --overlap-mode trace|serial|clock (default trace, one batch)\n"
@@ -110,6 +119,10 @@ static Buffer uploadBuffer(const void*data,VkDeviceSize size,VkBufferUsageFlags 
   void*p; VK_CHECK(vkMapMemory(C.dev,stg.mem,0,size,0,&p)); memcpy(p,data,(size_t)size); vkUnmapMemory(C.dev,stg.mem);
   VkCommandBuffer cb=beginCmd();
   VkBufferCopy cp{0,0,size}; vkCmdCopyBuffer(cb,stg.buf,dst.buf,1,&cp);
+  VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  ready.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT; ready.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT;
+  vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                       0,1,&ready,0,nullptr,0,nullptr);
   submitWait(cb); freeBuffer(stg);
   return dst;
 }
@@ -140,7 +153,8 @@ static Image makeImage(uint32_t w,uint32_t h,VkFormat fmt,VkImageUsageFlags usag
 static void freeImage(Image&im){
   if(im.view)vkDestroyImageView(C.dev,im.view,nullptr);
   if(im.img)vkDestroyImage(C.dev,im.img,nullptr);
-  if(im.mem)vkFreeMemory(C.dev,im.mem,nullptr); im={};
+  if(im.mem)vkFreeMemory(C.dev,im.mem,nullptr);
+  im={};
 }
 
 static VkShaderModule shader(const uint32_t*code,size_t words){
@@ -218,7 +232,8 @@ struct Target{
     freeImage(color); freeImage(resolve); freeImage(depthImg);
   }
   void begin(VkCommandBuffer cb){
-    VkClearValue clears[3]{}; clears[2].depthStencil={1.0f,0};
+    VkClearValue clears[3]{};
+    if(depthImg.img) clears[resolve.img?2:1].depthStencil={1.0f,0};
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     bi.renderPass=rp; bi.framebuffer=fb; bi.renderArea={{0,0},{w,h}};
     bi.clearValueCount=3; bi.pClearValues=clears;
@@ -301,6 +316,13 @@ static void freePipeline(Pipeline&P){
 // (one callback invocation) and sets drawsUsed.
 template<typename DrawFn>
 static double calibrateAndMeasure(DrawFn&&drawOnce, uint32_t&drawsUsed){
+  if(O.fixedPasses){
+    auto cb=beginCmd();
+    drawsUsed=O.fixedPasses;
+    drawOnce(cb,drawsUsed);
+    submitWait(cb);
+    return 0;
+  }
   auto run=[&](uint32_t draws)->double{
     VkCommandBuffer cb=beginCmd();
     vkCmdResetQueryPool(cb,C.queries,0,2);
@@ -383,12 +405,13 @@ static void benchTriangle(uint32_t triCount,uint32_t triSizePx,const std::string
     for(uint32_t i=0;i<n;i++) vkCmdDraw(cb,vertCount,1,0,0);
     vkCmdEndRenderPass(cb);
   },draws);
-  double mtri=(double)triCount/(msPer*1e3); // triangles per us = Mtri/s
+  double mtri=O.fixedPasses?0:(double)triCount/(msPer*1e3); // triangles per us = Mtri/s
   char buf[256];
   snprintf(buf,sizeof(buf),"topology=%s tri_size=%upx rt=%ux%u tris/draw=%u draws=%u",
            topo.c_str(),triSizePx,rt,rt,triCount,draws);
   results.push_back({"triangle",buf,mtri,"Mtri/s",msPer,(double)triCount});
-  printf("triangle  %-64s %10.1f Mtri/s  (%.3f ms/draw)\n",buf,mtri,msPer);
+  if(O.fixedPasses) printf("trace triangle %s\n",buf);
+  else printf("triangle  %-64s %10.1f Mtri/s  (%.3f ms/draw)\n",buf,mtri,msPer);
   freePipeline(P); vkDestroyShaderModule(C.dev,vs,nullptr);
   vkDestroyShaderModule(C.dev,fs,nullptr); freeBuffer(vb);
 }
@@ -413,12 +436,13 @@ static void benchPixel(uint32_t w,uint32_t h,uint32_t layers,VkFormat fmt,
     vkCmdEndRenderPass(cb);
   },draws);
   double pixels=(double)w*h*layers*msaa;
-  double gpix=pixels/(msPer*1e6); // pixels per us /1000 = Gpix/s
+  double gpix=O.fixedPasses?0:pixels/(msPer*1e6); // pixels per us /1000 = Gpix/s
   char buf[256];
   snprintf(buf,sizeof(buf),"%ux%u layers=%u format=%s msaa=%u depth=%s blend=%s draws=%u",
            w,h,layers,fmtName.c_str(),msaa,depth?"on":"off",blend?"on":"off",draws);
   results.push_back({"pixel",buf,gpix,"Gpix/s",msPer,pixels});
-  printf("pixel     %-64s %10.2f Gpix/s  (%.3f ms/pass)\n",buf,gpix,msPer);
+  if(O.fixedPasses) printf("trace pixel %s\n",buf);
+  else printf("pixel     %-64s %10.2f Gpix/s  (%.3f ms/pass)\n",buf,gpix,msPer);
   freePipeline(P); vkDestroyShaderModule(C.dev,vs,nullptr); vkDestroyShaderModule(C.dev,fs,nullptr);
 }
 
@@ -499,12 +523,13 @@ static void benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texS
     vkCmdEndRenderPass(cb);
   },draws);
   double texels=(double)w*h*samplesPerPx;
-  double gtex=texels/(msPer*1e6);
+  double gtex=O.fixedPasses?0:texels/(msPer*1e6);
   char buf[256];
   snprintf(buf,sizeof(buf),"%ux%u samples/px=%u tex=%ux%u filter=%s aniso=%.0f draws=%u",
            w,h,samplesPerPx,texSize,texSize,filter.c_str(),aniso,draws);
   results.push_back({"texel",buf,gtex,"Gtexel/s",msPer,texels});
-  printf("texel     %-64s %10.2f Gtexel/s (%.3f ms/pass)\n",buf,gtex,msPer);
+  if(O.fixedPasses) printf("trace texel %s\n",buf);
+  else printf("texel     %-64s %10.2f Gtexel/s (%.3f ms/pass)\n",buf,gtex,msPer);
   freePipeline(P); vkDestroyShaderModule(C.dev,vs,nullptr); vkDestroyShaderModule(C.dev,fs,nullptr);
   vkDestroyDescriptorPool(C.dev,dpool,nullptr);
   vkDestroyDescriptorSetLayout(C.dev,dsl,nullptr);
@@ -512,6 +537,7 @@ static void benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texS
 }
 
 #include "overlap.h"
+#include "baseline.h"
 
 int main(int argc,char**argv){
   bool listDevices=false;
@@ -541,6 +567,8 @@ int main(int argc,char**argv){
     else if(argVal(argc,argv,i,"--iterations",v)) O.iterations=overlap::number("--iterations",v,1,4096);
     else if(argVal(argc,argv,i,"--cs-order",v)) O.csOrder=v;
     else if(argVal(argc,argv,i,"--overlap-mode",v)) O.overlapMode=v;
+    else if(argVal(argc,argv,i,"--fixed-passes",v)) O.fixedPasses=overlap::number("--fixed-passes",v,1,1000000);
+    else if(baseline::parse(argc,argv,i)) continue;
     else if(!strcmp(argv[i],"--no-sweep")) O.sweep=false;
     else if(!strcmp(argv[i],"--list-devices")) listDevices=true;
     else if(!strcmp(argv[i],"-h")||!strcmp(argv[i],"--help")){ usage(); return 0; }
@@ -548,6 +576,16 @@ int main(int argc,char**argv){
   }
 
   bool doOverlap=O.test=="overlap";
+  bool doBaseline=baseline::isTest();
+  bool rate=O.test=="all" || O.test=="triangle" || O.test=="pixel" || O.test=="texel";
+  if(!rate && !doOverlap && !doBaseline){ fprintf(stderr,"unknown --test\n"); return 1; }
+  if(O.fixedPasses && (!rate || !O.layers || O.fixedPasses>UINT32_MAX/O.layers)){
+    fprintf(stderr,"--fixed-passes requires a rate test and a valid layer count\n"); return 1;
+  }
+  if(!doBaseline && !baseline::opt.options.empty()){
+    fprintf(stderr,"this option requires a baseline test\n"); return 1;
+  }
+  if(doBaseline && !baseline::validate()) return 1;
   bool sampleClock=doOverlap && O.overlapMode=="clock";
   if(doOverlap && !sampleClock && O.overlapMode!="trace" && O.overlapMode!="serial"){
     fprintf(stderr,"--overlap-mode expects trace, serial or clock\n"); return 1;
@@ -593,18 +631,18 @@ int main(int argc,char**argv){
   printf("device: %s (api %u.%u.%u, timestampPeriod %.1f ns)\n",C.props.deviceName,
          VK_VERSION_MAJOR(C.props.apiVersion),VK_VERSION_MINOR(C.props.apiVersion),
          VK_VERSION_PATCH(C.props.apiVersion),(double)C.props.limits.timestampPeriod);
-  if(!doOverlap && !C.props.limits.timestampComputeAndGraphics)
+  if(rate && !O.fixedPasses && !C.props.limits.timestampComputeAndGraphics)
     fprintf(stderr,"warning: timestamps may not be supported on graphics queue\n");
 
   uint32_t nq=0; vkGetPhysicalDeviceQueueFamilyProperties(C.phys,&nq,nullptr);
   std::vector<VkQueueFamilyProperties> qfs(nq);
   vkGetPhysicalDeviceQueueFamilyProperties(C.phys,&nq,qfs.data());
   C.qfam=UINT32_MAX;
-  VkQueueFlags required=VK_QUEUE_GRAPHICS_BIT;
+  VkQueueFlags required=baseline::compute()?VK_QUEUE_COMPUTE_BIT:VK_QUEUE_GRAPHICS_BIT;
   if(doOverlap) required|=VK_QUEUE_COMPUTE_BIT;
   for(uint32_t i=0;i<nq;i++) if((qfs[i].queueFlags&required)==required){ C.qfam=i; break; }
   if(C.qfam==UINT32_MAX){
-    fprintf(stderr,"no %s queue\n",doOverlap?"graphics+compute":"graphics"); return 1;
+    fprintf(stderr,"no compatible queue for %s\n",O.test.c_str()); return 1;
   }
   float prio=1.0f;
   VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -632,8 +670,8 @@ int main(int argc,char**argv){
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   pci.queueFamilyIndex=C.qfam; pci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   VK_CHECK(vkCreateCommandPool(C.dev,&pci,nullptr,&C.pool));
-  if(doOverlap){
-    bool ok=overlap::run();
+  if(doOverlap || doBaseline){
+    bool ok=doOverlap?overlap::run():baseline::run();
     vkDestroyCommandPool(C.dev,C.pool,nullptr);
     vkDestroyDevice(C.dev,nullptr);
     vkDestroyInstance(C.inst,nullptr);
@@ -641,7 +679,7 @@ int main(int argc,char**argv){
   }
   VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
   qpci.queryType=VK_QUERY_TYPE_TIMESTAMP; qpci.queryCount=2;
-  VK_CHECK(vkCreateQueryPool(C.dev,&qpci,nullptr,&C.queries));
+  if(!O.fixedPasses) VK_CHECK(vkCreateQueryPool(C.dev,&qpci,nullptr,&C.queries));
 
   bool doTri=O.test=="all"||O.test=="triangle";
   bool doPix=O.test=="all"||O.test=="pixel";
@@ -670,18 +708,24 @@ int main(int argc,char**argv){
 
   if(!O.json.empty()){
     std::ofstream f(O.json);
-    f<<"{\n  \"device\": \""<<C.props.deviceName<<"\",\n  \"results\": [\n";
+    f<<"{\n  \"device\": \""<<C.props.deviceName<<"\",\n";
+    if(O.fixedPasses) f<<"  \"mode\": \"trace\", \"fixed_passes\": "<<O.fixedPasses<<",\n";
+    f<<"  \"results\": [\n";
     for(size_t i=0;i<results.size();i++){
       auto&r=results[i];
-      f<<"    {\"test\": \""<<r.test<<"\", \"config\": \""<<r.config
-       <<"\", \"value\": "<<r.value<<", \"unit\": \""<<r.unit
-       <<"\", \"ms_per_pass\": "<<r.ms<<", \"work_per_pass\": "<<r.work<<"}"
-       <<(i+1<results.size()?",":"")<<"\n";
+      f<<"    {\"test\": \""<<r.test<<"\", \"config\": \""<<r.config<<"\"";
+      if(O.fixedPasses)
+        f<<", \"draw_calls\": "<<O.fixedPasses*(r.test=="pixel"?O.layers:1);
+      else
+        f<<", \"value\": "<<r.value<<", \"unit\": \""<<r.unit<<"\", \"ms_per_pass\": "<<r.ms;
+      f<<", \"work_per_pass\": "<<uint64_t(r.work)<<"}"<<(i+1<results.size()?",":"")<<"\n";
     }
     f<<"  ]\n}\n";
+    f.close();
+    if(!f){ fprintf(stderr,"failed to write %s\n",O.json.c_str()); return 1; }
     printf("wrote %s\n",O.json.c_str());
   }
-  vkDestroyQueryPool(C.dev,C.queries,nullptr);
+  if(C.queries) vkDestroyQueryPool(C.dev,C.queries,nullptr);
   vkDestroyCommandPool(C.dev,C.pool,nullptr);
   vkDestroyDevice(C.dev,nullptr);
   vkDestroyInstance(C.inst,nullptr);

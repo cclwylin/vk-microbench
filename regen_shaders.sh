@@ -30,3 +30,7 @@ generate shaders_spv.h "kTriVert tri.vert" "kQuadVert quad.vert" \
 generate overlap_spv.h "kOverlapVert overlap.vert -DSAMPLE_CLOCK" \
   "kOverlapFrag overlap.frag -DSAMPLE_CLOCK" "kOverlapComp overlap.comp -DSAMPLE_CLOCK" \
   "kCaptureVert overlap.vert -Os" "kCaptureFrag overlap.frag -Os" "kCaptureComp overlap.comp -Os"
+generate baseline_spv.h "kPassFrag stage.frag -Os" "kHeavyFrag stage.frag -DHEAVY_PS -Os" \
+  "kMinimalComp baseline.comp -DMINIMAL -Os" "kFmaComp baseline.comp -Os" \
+  "kChaseComp memory.comp -DCHASE -Os" "kReadComp memory.comp -DREAD -Os" \
+  "kWriteComp memory.comp -DWRITE -Os" "kCopyComp memory.comp -Os"

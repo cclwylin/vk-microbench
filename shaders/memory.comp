@@ -1,0 +1,44 @@
+#version 450
+layout(local_size_x_id=0) in;
+layout(constant_id=1) const uint requests=1u;
+layout(push_constant) uniform Params { uint base; uint steps; } pc;
+layout(set=0,binding=0,std430) writeonly buffer Output { uint result[]; };
+#ifndef WRITE
+layout(set=0,binding=1,std430) readonly buffer Input { uint data[]; };
+#endif
+
+void main(){
+#ifdef CHASE
+  uint index=pc.base;
+  for(uint i=0u;i<pc.steps;i++) index=data[index];
+  result[0]=index;
+#else
+  // Each request is contiguous across the lanes of this workgroup.
+  uint group=gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.y;
+  uint id=group*gl_WorkGroupSize.x+gl_LocalInvocationIndex;
+  uint start=group*gl_WorkGroupSize.x*pc.steps+gl_LocalInvocationIndex;
+#ifdef READ
+  uint sum=0u;
+#define ACCESS(i) sum+=data[offset+(i)*gl_WorkGroupSize.x]
+#elif defined(WRITE)
+#define ACCESS(i) result[offset+(i)*gl_WorkGroupSize.x]=offset+(i)*gl_WorkGroupSize.x+1u
+#else
+#define ACCESS(i) result[offset+(i)*gl_WorkGroupSize.x]=data[offset+(i)*gl_WorkGroupSize.x]
+#endif
+  for(uint base=0u;base<pc.steps;base+=requests){
+    uint offset=start+base*gl_WorkGroupSize.x;
+    ACCESS(0u);
+    if(requests>=4u){
+      ACCESS(1u); ACCESS(2u); ACCESS(3u);
+    }
+    if(requests>=16u){
+      ACCESS(4u); ACCESS(5u); ACCESS(6u); ACCESS(7u);
+      ACCESS(8u); ACCESS(9u); ACCESS(10u); ACCESS(11u);
+      ACCESS(12u); ACCESS(13u); ACCESS(14u); ACCESS(15u);
+    }
+  }
+#ifdef READ
+  result[id]=sum;
+#endif
+#endif
+}

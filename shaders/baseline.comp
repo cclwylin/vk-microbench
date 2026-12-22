@@ -1,0 +1,38 @@
+#version 450
+// Constant IDs 0 and 1 select the workgroup size and number of FP32 chains.
+layout(local_size_x_id=0) in;
+layout(constant_id=1) const uint chains=1u;
+layout(push_constant) uniform Params { uint base; uint steps; } pc;
+layout(set=0,binding=0,std430) writeonly buffer Output { uint result[]; };
+
+void main(){
+  uint id=pc.base+gl_GlobalInvocationID.x;
+#ifdef MINIMAL
+  result[id]=id+1u;
+#else
+  // Name each accumulator explicitly so no dynamic array indexing or
+  // per-invocation scratch is required. Preserve every chain in the output.
+  float seed=float(id & 255u)*(1.0/256.0);
+  float a=seed, b=seed+1.0, c=seed+2.0, d=seed+3.0;
+  float e=seed+4.0, f=seed+5.0, g=seed+6.0, h=seed+7.0;
+  const float mul=0.999755859375, inc=0.0009765625;
+  for(uint i=0u;i<pc.steps;i++){
+    a=fma(a,mul,inc);
+    if(chains>=2u) b=fma(b,mul,inc);
+    if(chains>=4u){
+      c=fma(c,mul,inc);
+      d=fma(d,mul,inc);
+    }
+    if(chains>=8u){
+      e=fma(e,mul,inc);
+      f=fma(f,mul,inc);
+      g=fma(g,mul,inc);
+      h=fma(h,mul,inc);
+    }
+  }
+  if(chains>=8u) a+=(e+f)+(g+h);
+  if(chains>=4u) a+=c+d;
+  if(chains>=2u) a+=b;
+  result[id]=floatBitsToUint(a);
+#endif
+}

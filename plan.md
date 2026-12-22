@@ -6,9 +6,9 @@
 
 ## 總數與原有測項
 
-**全計畫共 40 個測試主題，已包含原有測項。** 其中 P0 有 10 項、P1 有 19 項、P2 有 11 項。按實作進度分為 3 項現有、6 項部分支援、31 項規劃中。
+**全計畫共 40 個測試主題，已包含原有測項。** 其中 P0 有 10 項、P1 有 19 項、P2 有 11 項。按實作進度分為 11 項現有、5 項部分支援、24 項規劃中。
 
-若按**第一批可跑的設定**來算，原本 19 組加上 4 組跨幀對照，共 23 組。預設 `--test all` 仍只跑原本的 19 組。跨幀的九格是每對 frame 的觀察值，毋須為每格另跑一次。
+**原始測試與跨幀對照**共 23 組，含原本 19 組與 4 組跨幀對照。預設 `--test all` 仍只跑原本的 19 組。跨幀的九格是每對 frame 的觀察值，毋須為每格另跑一次。
 
 | 測項 | 設定 | 組數 | 對應主題 ID |
 |---|---|---:|---|
@@ -17,7 +17,21 @@
 | Texel | 1024² nearest / linear，加上 256²、4096² linear | 4 | 27、28 |
 | Overlap | CS before / after × trace / serial | 4 | 01，延伸至 02、32 |
 
-完整掃描的執行次數取決於參數、控制組和重複次數。主題數和設定組數分開統計。
+### P0 執行入口
+
+P0 的 10 個主題都有固定工作量模式。預設矩陣共 **95 組**，包含上述 4 組跨幀對照，與原有設定有重疊，不將兩份清單直接相加。
+
+| ID | 01 | 02 | 03 | 04 | 05 | 06 | 07 | 08 | 09 | 10 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 組數 | 4 | 8 | 15 | 6 | 9 | 12 | 7 | 13 | 9 | 12 |
+
+```sh
+python3 tools/p0.py
+python3 tools/p0.py --run --out captures
+python3 tools/p0.py --id 8 --id 9 --max-kib 1024 --run --verify --out checks
+```
+
+第一條只列出命令，第二條逐組執行，第三條示範縮小工作集並回讀計算結果。腳本預設使用 `./build/vk-microbench`，可用 `--bin` 指定其他路徑。JSON 記錄工作量，trace 仍需用擷取工具錄製。見 [README](README.md#fixed-workloads-for-simulator-captures)。
 
 ## 1. 先跑這四筆
 
@@ -71,14 +85,14 @@
 |---|---|---|---|
 | 01 | 現有 | 前述四筆跨幀測試，固定 4 幀、32 iterations | 九格 overlap、batch cycles、frame latency |
 | 02 | 現有 | 固定每幀工作量，掃 2 / 4 / 8 幀；另固定 4 幀掃 8 / 32 / 128 iterations | 完成間距、在途幀數峰值、從何處開始飽和 |
-| 03 | 規劃 | 空 command buffer、零工作量 draw / dispatch、最小非零工作量各做 1 / 16 / 256 次 | command processor cycles、實際解碼命令數。確認空命令是否被 driver 消掉 |
-| 04 | 規劃 | 同一 payload 拆成 1 / 4 / 16 次 draw 或 dispatch，總頂點或 thread 數固定 | cycles 對命令數的斜率、前端空轉、啟動成本 |
-| 05 | 規劃 | 分別讓 VS、PS、CS 跑重算術，另外兩階段降到最小。VS 可用 rasterizer discard，須保留可觀測輸出 | 各 stage 的 issued instructions/cycle、有效 lane/cycle、工作量與 cycles 的斜率 |
-| 06 | 規劃 | FP32 FMA 單相依鏈，掃 16 / 64 / 256 次。再改 2 / 4 / 8 條獨立鏈，保持總指令數 | 每步相依延遲、最大 FMA/cycle、scoreboard stall、暫存器數 |
-| 07 | 規劃 | CS 固定總 invocation，local size 32 / 64 / 128 / 256，另掃 group 總數 | resident / eligible waves、occupancy、尾端未滿 wave、每核心分配 |
-| 08 | 規劃 | SSBO 隨機置換的 pointer chase，單 lane、單鏈，工作集從 4 KiB 倍增至超過 L2 | cycles/load、L1/L2 hit、miss latency、TLB miss，找容量轉折 |
-| 09 | 規劃 | SSBO 連續 read、write、copy 分開，固定可驗證輸出，掃 1 / 4 / 16 個獨立 request | 有效 bytes/cycle、L2 與 DRAM 實際 bytes/cycle、未完成請求數 |
-| 10 | 部分 | 固定 256² RGBA8，掃 1 / 4 / 16 層，另對照開 depth、blend、MSAA 4× | covered pixels、PS invocations、samples written、color/depth traffic |
+| 03 | 現有 | 空 command buffer、零工作量 draw / dispatch、最小非零工作量各做 1 / 16 / 256 次 | command processor cycles、實際解碼命令數。確認空命令是否被 driver 消掉 |
+| 04 | 現有 | 同一 payload 拆成 1 / 4 / 16 次 draw 或 dispatch，總頂點或 thread 數固定 | cycles 對命令數的斜率、前端空轉、啟動成本 |
+| 05 | 現有 | 分別讓 VS、PS、CS 跑重算術，另外兩階段降到最小。VS 可用 rasterizer discard，須保留可觀測輸出 | 各 stage 的 issued instructions/cycle、有效 lane/cycle、工作量與 cycles 的斜率 |
+| 06 | 現有 | FP32 FMA 單相依鏈，掃 16 / 64 / 256 次。再改 2 / 4 / 8 條獨立鏈，保持總指令數 | 每步相依延遲、最大 FMA/cycle、scoreboard stall、暫存器數 |
+| 07 | 現有 | CS 固定總 invocation，local size 32 / 64 / 128 / 256，另掃 group 總數 | resident / eligible waves、occupancy、尾端未滿 wave、每核心分配 |
+| 08 | 現有 | SSBO 隨機置換的 pointer chase，單 lane、單鏈，工作集從 4 KiB 倍增至超過 L2 | cycles/load、L1/L2 hit、miss latency、TLB miss，找容量轉折 |
+| 09 | 現有 | SSBO 連續 read、write、copy 分開，固定可驗證輸出，掃 1 / 4 / 16 個獨立 request | 有效 bytes/cycle、L2 與 DRAM 實際 bytes/cycle、未完成請求數 |
+| 10 | 現有 | 固定 256² RGBA8，掃 1 / 4 / 16 層，另對照開 depth、blend、MSAA 4× | covered pixels、PS invocations、samples written、color/depth traffic |
 
 ### P1　解釋單元瓶頸與共享資源競爭
 
@@ -126,12 +140,12 @@
 |---|---|---|
 | A | 01，四份 trace | 能否正確辨認 frame、stage、同週期發射和序列化對照？ |
 | B | 02、10、21、27，各先取兩個端點 | 改變在途幀數、圖層、幾何及取樣負載，counter 是否往預期方向變化？ |
-| C | 優先新增 03、05、06、08、09 | 固定成本、單 stage 吞吐、算術延遲、記憶體延遲與頻寬各是多少？ |
+| C | 03、05、06、08、09 | 固定成本、單 stage 吞吐、算術延遲、記憶體延遲與頻寬各是多少？ |
 | D | 30、31、32，其他依瓶頸選擇 | 能否用單元基準解釋混合負載？哪個相依性或資源讓重疊消失？ |
 
 **現有三項 rate 測試的注意事項**
 
-1. 舊測項會自動校正 draw 數。錄製時保留命令與實際 draws，選取固定工作量的 draw 或 pass 做比較。計畫新增固定工作量錄製模式，讓各 simulator 的輸入完全一致。
+1. 錄製舊測項時加上 `--fixed-passes N` 跳過校正與 timestamp query。記錄實際 draw_calls，pixel 的 draw 次數為 N × layers。
 2. Triangle strip 目前換列時會跨回首欄。量 setup 前先統計跨列長三角形與實際覆蓋，必要時以 primitive restart 或分列 draw 對照。
 3. Pixel depth 開啟時，現有全螢幕幾何使用相同深度與 LESS_OR_EQUAL。要測 Early-Z，需另做受控的前後遮擋。MSAA 同時記 pixel、sample、PS invocation 三個分母。
 4. 目前 `shaders/tex.frag` 的取樣座標只加固定偏移。樣本累加有資料相依，下一次讀取的地址可以提早計算。第 28 項要確認編譯後 ISA 的下次地址真的使用上一次取樣值。
@@ -154,7 +168,7 @@
 run_id,frame_id,submit_id,stage,core_id,begin_cycle,end_cycle
 ```
 
-建議的跨幀輸出，每組 frame pair 保留九列。若只回報平均，偶發的 overlap 或長尾延遲會消失。
+用 `python3 tools/overlap_cycles.py issue.csv > overlap.csv` 產生跨幀輸出。序列化對照可加 `--serial` 檢查順序。輸入可多附一欄 `batch_cycles`，省略時輸出留白。每組 frame pair 保留九列。若只回報平均，偶發的 overlap 或長尾延遲會消失。
 
 ```csv
 run_id,frame_n,frame_next,stage_n,stage_next,issue_n_cycles,issue_next_cycles,overlap_cycles,overlap_pct,same_core_overlap_cycles,batch_cycles
