@@ -16,7 +16,7 @@ assert len(set(names)) == 196
 
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)
-    subprocess.run([sys.executable, str(runner), "--bin", exe, "--run", "--verify",
+    subprocess.run([sys.executable, "-B", str(runner), "--bin", exe, "--run", "--verify",
                     "--out", tmp], check=True, stdout=subprocess.DEVNULL)
     missing = set(names) - {p.stem for p in out.glob("*.json")}
     assert missing <= {"11-fp16"}, missing

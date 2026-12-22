@@ -6,7 +6,7 @@
 
 ## 總數與原有測項
 
-**全計畫共 40 個測試主題，已包含原有測項。** 其中 P0 有 10 項、P1 有 19 項、P2 有 11 項。按實作進度分為 29 項現有、1 項部分支援、10 項規劃中。
+**全計畫共 40 個測試主題，已包含原有測項。** 其中 P0 有 10 項、P1 有 19 項、P2 有 11 項。40 項均已實作。P0、P1、P2 的預設清單合計 **373 組固定設定**（95 + 196 + 82），可執行的組數取決於裝置能力。
 
 **原始測試與跨幀對照**共 23 組，含原本 19 組與 4 組跨幀對照。預設 `--test all` 仍只跑原本的 19 組。跨幀的九格是每對 frame 的觀察值，毋須為每格另跑一次。
 
@@ -56,6 +56,27 @@ python3 tools/p1.py --run --verify --require-all --out p1-checks
 - 功能檢查時加 `--verify`，在工作完成後回讀，與 CPU 計算值、像素覆蓋或取樣結果比對。每次使用新的輸出目錄。`11-fp16` 需要 Vulkan 1.2 的 `shaderFloat16`，不支援時跳過，加上 `--require-all` 會將跳過視為失敗。
 - 第 14、19 項的 `--wave-size` 預設為 32，只控制邏輯分組。第 16 項用 8 MiB 工作集製造 cache 壓力，是否驅逐要看 counter。第 17 項以 4 KiB page、64 B cache line 計算位址。第 19 項的跨 workgroup 共用位址只適用於 SSBO。
 
+### P2 執行入口
+
+P2 的 11 個主題共 **82 組**，包含排程與同步 48 組、tile 與壓縮 34 組。
+
+| ID | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 組數 | 9 | 12 | 6 | 6 | 4 | 4 | 3 | 4 | 18 | 13 | 3 |
+
+```sh
+./build/vk-microbench --list-p2
+./build/vk-microbench --test p2 --op 30-ps-128 --json ps-heavy.json
+python3 tools/p2.py --id 31 --id 32 --run --out p2-traces
+python3 tools/p2.py --run --verify --out p2-checks
+```
+
+- 第 30 項每組 4 幀，每幀一個 submit。第 31 項 A 是 CS，B 是繪圖。`same` 放在同一個 submit，`cross` 將兩份工作分別放在相鄰的兩個 submit。第 34 項固定 8 幀，重用前只等該組資源的 fence。
+- 第 32 項只有 `read-vs` 與 `read-ps` 讀取 CS 寫入的資料。功能驗證時比較每個輸出值，另記錄 `color_checksum`。四種獨立工作應得到相同結果。
+- 第 33、37 項的第一個 submit 執行 CS 或 copy，第二個 submit 繪圖。相依組用 binary semaphore 等待資料供 PS 讀取。裝置只有一條通用 queue 時，雙 queue、專用 compute、專用 transfer 各跳過兩組，仍可執行 76 組。加上 `--require-all` 可要求全部支援。
+- 第 38 項以 16、32、64 px 為假設邊界，三角形兩直角邊各掃邊界前後 1 px。第 39 項的 LOAD 有獨立初始化，4× MSAA 的 DONT_CARE 只丟棄多重取樣影像，resolve 保留。第 40 項固定 256² RGBA8，觀察壓縮時另記 PS 工作量。
+- `workload_submit` 是從 0 起算的第一筆工作提交，順序依 host 呼叫計算。`workload_submits` 是要分析的提交數量。錄製時省略 `--verify`。Mesa 可用於驗證輸出與同步，效能數據取自 simulator。
+
 ## 1. 先跑這四筆
 
 在含有 `--test overlap` 的版本建置後執行。每條命令各錄一份完整 trace。若用 CMake，將執行檔路徑改成 `./build/vk-microbench`。
@@ -100,7 +121,7 @@ python3 tools/p1.py --run --verify --require-all --out p1-checks
 
 ## 2. 測項清單與實作順序
 
-**現有**表示目前有對應 workload。**部分**表示可先用現有參數觀察，仍需補隔離條件或參數。**規劃**表示尚未實作。每列先取最小值、中間值和最大值，只有出現轉折才加密取樣，避免跑完整笛卡兒積。
+**現有**表示已有對應 workload。各項 counter 仍需由 simulator 提供。每列先取最小值、中間值和最大值，只有出現轉折才加密取樣，避免跑完整笛卡兒積。
 
 ### P0　先建立可解釋的基線
 
@@ -145,17 +166,17 @@ python3 tools/p1.py --run --verify --require-all --out p1-checks
 
 | ID | 狀態 | 測法與參數 | 要看的數據 |
 |---|---|---|---|
-| 30 | 規劃 | 把各 stage 的 iterations 獨立調成 8 / 32 / 128，做 VS-heavy、PS-heavy、CS-heavy 和平衡幀 | 哪個階段拖長 frame、哪一格 overlap 改變 |
-| 31 | 規劃 | 固定總工作，對照 A→B 與 B→A、同幀與跨幀。分別搭配 ALU+ALU、ALU+memory、texture+memory | 同時發射、完成時間、共享頻寬、每個 stage 的變慢幅度 |
-| 32 | 部分 | 獨立資源下比較無 barrier、指定 stage execution barrier、ALL_COMMANDS。另做 CS 寫入供 VS 或 PS 讀取的正確 memory barrier | flush / invalidate、等待週期、資料 checksum、被阻塞的 stage |
-| 33 | 規劃 | 比較單 queue、同 family 雙 queue、專用 compute queue。獨立工作與 semaphore 相依分開 | queue busy、交集、等待區間、是否映射到相同引擎 |
-| 34 | 規劃 | 固定 8 幀，改用 1 / 2 / 3 / 4 組循環資源。重用前等待該資源的完成訊號 | 資源重用等待、在途數、吞吐與延遲的折衷 |
-| 35 | 規劃 | 同樣的 draw，分別重複相同 pipeline、交替 pipeline、改 descriptor、只改 push constant | command bytes、state change、前端與 shader 空轉 |
-| 36 | 規劃 | 大 dispatch 與小 draw 混跑，再把 dispatch 切成 4 / 16 份 | 小工作的排隊時間、最大等待、搶占或排程粒度 |
-| 37 | 規劃 | 複製與繪圖使用獨立 buffer，對照單 queue 及可用的 transfer queue，再加 copy→consumer 相依 | copy engine busy、memory contention、consumer 等待 |
-| 38 | 規劃 | 若有 tile 模型，掃 tile 邊界前後一個 pixel、不同三角形覆蓋的 tile 數、幾何集中與平均分布 | tile 數、每 tile primitive 清單、binning cycles、負載不均 |
-| 39 | 規劃 | tile renderer 比較 attachment CLEAR / LOAD、STORE / DONT_CARE、單 pass / 拆 pass、transient MSAA resolve | tile load/store bytes、spill 次數、外存頻寬、resolve 成本 |
-| 40 | 規劃 | 若有壓縮模型，固定格式及覆蓋率，對照純色、漸層、固定亂數輸出 | 未壓縮大小與實際 bytes 比、metadata 流量、壓縮單元 busy |
+| 30 | 現有 | 把各 stage 的 iterations 獨立調成 8 / 32 / 128，做 VS-heavy、PS-heavy、CS-heavy 和平衡幀 | 哪個階段拖長 frame、哪一格 overlap 改變 |
+| 31 | 現有 | 固定總工作，對照 A→B 與 B→A、同幀與跨幀。分別搭配 ALU+ALU、ALU+memory、texture+memory | 同時發射、完成時間、共享頻寬、每個 stage 的變慢幅度 |
+| 32 | 現有 | 獨立資源下比較無 barrier、指定 stage execution barrier、ALL_COMMANDS。另做 CS 寫入供 VS 或 PS 讀取的正確 memory barrier | flush / invalidate、等待週期、資料 checksum、被阻塞的 stage |
+| 33 | 現有 | 比較單 queue、同 family 雙 queue、專用 compute queue。獨立工作與 semaphore 相依分開 | queue busy、交集、等待區間、是否映射到相同引擎 |
+| 34 | 現有 | 固定 8 幀，改用 1 / 2 / 3 / 4 組循環資源。重用前等待該資源的完成訊號 | 資源重用等待、在途數、吞吐與延遲的折衷 |
+| 35 | 現有 | 同樣的 draw，分別重複相同 pipeline、交替 pipeline、改 descriptor、只改 push constant | command bytes、state change、前端與 shader 空轉 |
+| 36 | 現有 | 大 dispatch 與小 draw 混跑，再把 dispatch 切成 4 / 16 份 | 小工作的排隊時間、最大等待、搶占或排程粒度 |
+| 37 | 現有 | 複製與繪圖使用獨立 buffer，對照單 queue 及可用的 transfer queue，再加 copy→consumer 相依 | copy engine busy、memory contention、consumer 等待 |
+| 38 | 現有 | 若有 tile 模型，掃 tile 邊界前後一個 pixel、不同三角形覆蓋的 tile 數、幾何集中與平均分布 | tile 數、每 tile primitive 清單、binning cycles、負載不均 |
+| 39 | 現有 | tile renderer 比較 attachment CLEAR / LOAD、STORE / DONT_CARE、單 pass / 拆 pass、transient MSAA resolve | tile load/store bytes、spill 次數、外存頻寬、resolve 成本 |
+| 40 | 現有 | 若有壓縮模型，固定格式及覆蓋率，對照純色、漸層、固定亂數輸出 | 未壓縮大小與實際 bytes 比、metadata 流量、壓縮單元 busy |
 
 ## 3. 第一輪怎麼排
 

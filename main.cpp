@@ -40,6 +40,7 @@ static void usage(){
 "vk-microbench - offscreen rates and fixed simulator workloads\n"
 "Usage: vk-microbench [options]\n"
 "  --test triangle|pixel|texel|all|overlap   (default all: three rate tests)\n"
+"  --test p2 --op NAME   use --list-p2 for all presets, --verify for output checks\n"
 "  --test p1 --op NAME   use --list-p1 for all presets, --wave-size 4/8/16/32/64\n"
 "  --test command|stage|fma|memory   (one fixed simulator workload)\n"
 "  --fixed-passes N      rate tests: one recording, no timing/calibration\n"
@@ -82,10 +83,16 @@ struct Ctx{
 static Ctx C;
 
 struct Buffer{ VkBuffer buf=VK_NULL_HANDLE; VkDeviceMemory mem=VK_NULL_HANDLE; VkDeviceSize size=0; };
-static Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props){
+static Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
+                         uint32_t otherFamily=VK_QUEUE_FAMILY_IGNORED){
   Buffer b; b.size=size;
   VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   ci.size=size; ci.usage=usage; ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+  uint32_t families[]={C.qfam,otherFamily};
+  if(otherFamily!=VK_QUEUE_FAMILY_IGNORED && otherFamily!=C.qfam){
+    ci.sharingMode=VK_SHARING_MODE_CONCURRENT;
+    ci.queueFamilyIndexCount=2; ci.pQueueFamilyIndices=families;
+  }
   VK_CHECK(vkCreateBuffer(C.dev,&ci,nullptr,&b.buf));
   VkMemoryRequirements req; vkGetBufferMemoryRequirements(C.dev,b.buf,&req);
   VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -96,9 +103,9 @@ static Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPr
 }
 static void freeBuffer(Buffer&b){ if(b.buf)vkDestroyBuffer(C.dev,b.buf,nullptr); if(b.mem)vkFreeMemory(C.dev,b.mem,nullptr); b={}; }
 
-static VkCommandBuffer beginCmd(){
+static VkCommandBuffer beginCmd(VkCommandPool pool=VK_NULL_HANDLE){
   VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-  ai.commandPool=C.pool; ai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount=1;
+  ai.commandPool=pool?pool:C.pool; ai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount=1;
   VkCommandBuffer cb; VK_CHECK(vkAllocateCommandBuffers(C.dev,&ai,&cb));
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -183,6 +190,9 @@ struct Result{
 static std::vector<Result> results;
 
 // Render target bundle: color (+resolve if MSAA) (+depth), renderpass, framebuffer.
+struct AttachmentOps{
+  bool load=false,discard=false,transient=false;
+};
 struct Target{
   uint32_t w,h; VkFormat fmt; VkSampleCountFlagBits samples;
   Image color[4],resolve[4],depthImg;
@@ -190,65 +200,85 @@ struct Target{
   Image& output(uint32_t index){return resolve[index].img?resolve[index]:color[index];}
   VkRenderPass rp; VkFramebuffer fb;
   Target(uint32_t w_,uint32_t h_,VkFormat f,uint32_t msaa,bool depth,
-         uint32_t colors=1,bool clear=false,bool readback=false):w(w_),h(h_),fmt(f),count(colors){
+         uint32_t colors=1,bool clear=false,bool readback=false,AttachmentOps ops={}):w(w_),h(h_),fmt(f),count(colors){
     samples=sampleCount(msaa);
     VkImageUsageFlags usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if(readback) usage|=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    VkImageUsageFlags colorUsage=msaa>1?VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT):usage;
+    if(ops.transient) colorUsage|=VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    for(uint32_t i=0;i<count;i++){
+      color[i]=makeImage(w,h,fmt,colorUsage,samples);
+      if(msaa>1) resolve[i]=makeImage(w,h,fmt,usage);
+    }
+    if(depth) depthImg=makeImage(w,h,VK_FORMAT_D32_SFLOAT,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                 samples,VK_IMAGE_ASPECT_DEPTH_BIT);
+    rp=pass(clear,ops);
+    std::vector<VkImageView> views;
+    for(uint32_t i=0;i<count;i++) views.push_back(color[i].view);
+    if(msaa>1) for(uint32_t i=0;i<count;i++) views.push_back(resolve[i].view);
+    if(depth) views.push_back(depthImg.view);
+    VkFramebufferCreateInfo fbi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fbi.renderPass=rp; fbi.attachmentCount=(uint32_t)views.size(); fbi.pAttachments=views.data();
+    fbi.width=w; fbi.height=h; fbi.layers=1;
+    VK_CHECK(vkCreateFramebuffer(C.dev,&fbi,nullptr,&fb));
+  }
+  // Load/store ops can vary between compatible passes on this framebuffer.
+  VkRenderPass pass(bool clear,AttachmentOps ops={}){
+    bool depth=depthImg.img,msaa=samples!=VK_SAMPLE_COUNT_1_BIT;
     std::vector<VkAttachmentDescription> atts;
     VkAttachmentDescription ca{}; ca.format=fmt; ca.samples=samples;
     ca.loadOp=clear?VK_ATTACHMENT_LOAD_OP_CLEAR:VK_ATTACHMENT_LOAD_OP_DONT_CARE; ca.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
     ca.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE; ca.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
     ca.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED; ca.finalLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    std::vector<VkImageView> views;
+    if(ops.load){
+      ca.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;
+      ca.initialLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    }
+    if(ops.discard) ca.storeOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
     VkAttachmentReference colorRef[4]{},resolveRef[4]{};
     VkAttachmentReference depthRef{VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     for(uint32_t i=0;i<count;i++){
-      color[i]=makeImage(w,h,fmt,msaa>1?VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT):usage,samples);
       colorRef[i]={uint32_t(atts.size()),VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-      atts.push_back(ca); views.push_back(color[i].view);
+      atts.push_back(ca);
     }
-    if(msaa>1) for(uint32_t i=0;i<count;i++){
-      resolve[i]=makeImage(w,h,fmt,usage);
-      VkAttachmentDescription ra=ca;
+    if(msaa) for(uint32_t i=0;i<count;i++){
+      // The resolve remains readable even when the multisample image is discarded.
+      VkAttachmentDescription ra=ca; ra.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
       ra.samples=VK_SAMPLE_COUNT_1_BIT; ra.loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       resolveRef[i]={uint32_t(atts.size()),VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-      atts.push_back(ra); views.push_back(resolve[i].view);
+      atts.push_back(ra);
     }
     if(depth){
       VkFormat df=VK_FORMAT_D32_SFLOAT;
-      depthImg=makeImage(w,h,df,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,samples,
-                         VK_IMAGE_ASPECT_DEPTH_BIT);
       VkAttachmentDescription da{}; da.format=df; da.samples=samples;
       da.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR; da.storeOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
       da.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE; da.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
       da.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
       da.finalLayout=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-      atts.push_back(da); depthRef.attachment=(uint32_t)atts.size()-1; views.push_back(depthImg.view);
+      atts.push_back(da); depthRef.attachment=(uint32_t)atts.size()-1;
     }
     VkSubpassDescription sp{}; sp.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;
     sp.colorAttachmentCount=count; sp.pColorAttachments=colorRef;
-    sp.pResolveAttachments=(msaa>1?resolveRef:nullptr);
+    sp.pResolveAttachments=(msaa?resolveRef:nullptr);
     sp.pDepthStencilAttachment=(depth?&depthRef:nullptr);
     VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     rpi.attachmentCount=(uint32_t)atts.size(); rpi.pAttachments=atts.data();
     rpi.subpassCount=1; rpi.pSubpasses=&sp;
-    VK_CHECK(vkCreateRenderPass(C.dev,&rpi,nullptr,&rp));
-    VkFramebufferCreateInfo fbi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    fbi.renderPass=rp; fbi.attachmentCount=(uint32_t)views.size(); fbi.pAttachments=views.data();
-    fbi.width=w; fbi.height=h; fbi.layers=1;
-    VK_CHECK(vkCreateFramebuffer(C.dev,&fbi,nullptr,&fb));
+    VkRenderPass result;
+    VK_CHECK(vkCreateRenderPass(C.dev,&rpi,nullptr,&result));
+    return result;
   }
   ~Target(){
     vkDestroyFramebuffer(C.dev,fb,nullptr); vkDestroyRenderPass(C.dev,rp,nullptr);
     for(uint32_t i=0;i<count;i++){ freeImage(color[i]); freeImage(resolve[i]); }
     freeImage(depthImg);
   }
-  void begin(VkCommandBuffer cb){
+  void begin(VkCommandBuffer cb,VkRenderPass compatible=VK_NULL_HANDLE){
     VkClearValue clears[9]{};
     uint32_t clearCount=count*(resolve[0].img?2:1);
     if(depthImg.img) clears[clearCount++].depthStencil={1.0f,0};
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    bi.renderPass=rp; bi.framebuffer=fb; bi.renderArea={{0,0},{w,h}};
+    bi.renderPass=compatible?compatible:rp; bi.framebuffer=fb; bi.renderArea={{0,0},{w,h}};
     bi.clearValueCount=clearCount; bi.pClearValues=clears;
     vkCmdBeginRenderPass(cb,&bi,VK_SUBPASS_CONTENTS_INLINE);
     VkViewport vp{0,0,(float)w,(float)h,0,1}; vkCmdSetViewport(cb,0,1,&vp);
@@ -581,6 +611,9 @@ static bool benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texS
 #include "baseline.h"
 #include "p1.h"
 #include "p1_graphics.h"
+#include "p2.h"
+#include "p2_tiles.h"
+#include "p2_schedule.h"
 
 int main(int argc,char**argv){
   bool listDevices=false,waveSet=false;
@@ -615,6 +648,10 @@ int main(int argc,char**argv){
     else if(argVal(argc,argv,i,"--cs-order",v)) O.csOrder=v;
     else if(argVal(argc,argv,i,"--overlap-mode",v)) O.overlapMode=v;
     else if(argVal(argc,argv,i,"--fixed-passes",v)) O.fixedPasses=overlap::number("--fixed-passes",v,1,1000000);
+    else if(!strcmp(argv[i],"--list-p2")){
+      for(auto& c:p2::cases()) printf("%s\n",c.name.c_str());
+      return 0;
+    }
     else if(!strcmp(argv[i],"--list-p1")){
       for(auto& c:p1::cases()) printf("%s\n",c.name.c_str());
       return 0;
@@ -632,15 +669,17 @@ int main(int argc,char**argv){
 
   bool doOverlap=O.test=="overlap";
   bool doP1=O.test=="p1";
-  if(doP1 && !presetOverride.empty()){
-    fprintf(stderr,"P1 uses fixed presets, remove %s\n",presetOverride.c_str()); return 1;
+  bool doP2=O.test=="p2";
+  if((doP1 || doP2) && !presetOverride.empty()){
+    fprintf(stderr,"P1/P2 use fixed presets, remove %s\n",presetOverride.c_str()); return 1;
   }
   if(doP1 && !p1::select()) return 1;
+  if(doP2 && !p2::select()) return 1;
   if(waveSet && p1::selected.id!=14 && p1::selected.id!=19){
     fprintf(stderr,"--wave-size requires P1 topic 14 or 19\n"); return 1;
   }
   if(p1::wave&(p1::wave-1)){fprintf(stderr,"--wave-size must be a power of two\n");return 1;}
-  bool doBaseline=baseline::isTest() || doP1;
+  bool doBaseline=baseline::isTest() || doP1 || doP2;
   bool rate=O.test=="all" || O.test=="triangle" || O.test=="pixel" || O.test=="texel";
   if(!rate && !doOverlap && !doBaseline){ fprintf(stderr,"unknown --test\n"); return 1; }
   if(O.fixedPasses && (!rate || !O.layers || O.fixedPasses>UINT32_MAX/O.layers)){
@@ -649,7 +688,7 @@ int main(int argc,char**argv){
   if(!doBaseline && !baseline::opt.options.empty()){
     fprintf(stderr,"this option requires a baseline test\n"); return 1;
   }
-  if(doBaseline && !doP1 && !baseline::validate()) return 1;
+  if(doBaseline && !doP1 && !doP2 && !baseline::validate()) return 1;
   bool sampleClock=doOverlap && O.overlapMode=="clock";
   if(doOverlap && !sampleClock && O.overlapMode!="trace" && O.overlapMode!="serial"){
     fprintf(stderr,"--overlap-mode expects trace, serial or clock\n"); return 1;
@@ -703,14 +742,16 @@ int main(int argc,char**argv){
   vkGetPhysicalDeviceQueueFamilyProperties(C.phys,&nq,qfs.data());
   C.qfam=UINT32_MAX;
   VkQueueFlags required=(baseline::compute() || (doP1 && p1::selected.id<=20))?VK_QUEUE_COMPUTE_BIT:VK_QUEUE_GRAPHICS_BIT;
-  if(doOverlap) required|=VK_QUEUE_COMPUTE_BIT;
+  if(doOverlap || (doP2 && p2::test.id<=36 && p2::test.id!=35 &&
+                   p2::test.queue!=p2::Queue::compute)) required|=VK_QUEUE_COMPUTE_BIT;
   for(uint32_t i=0;i<nq;i++) if((qfs[i].queueFlags&required)==required){ C.qfam=i; break; }
   if(C.qfam==UINT32_MAX){
     fprintf(stderr,"no compatible queue for %s\n",O.test.c_str()); return 1;
   }
-  float prio=1.0f;
-  VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-  qci.queueFamilyIndex=C.qfam; qci.queueCount=1; qci.pQueuePriorities=&prio;
+  float priorities[]={1.0f,1.0f};
+  VkDeviceQueueCreateInfo queues[2]{};
+  queues[0].sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+  queues[0].queueFamilyIndex=C.qfam; queues[0].queueCount=1; queues[0].pQueuePriorities=priorities;
   VkPhysicalDeviceFeatures feats{};
   if(O.aniso>1.0f){
     VkPhysicalDeviceFeatures avail; vkGetPhysicalDeviceFeatures(C.phys,&avail);
@@ -718,7 +759,12 @@ int main(int argc,char**argv){
     else fprintf(stderr,"warning: samplerAnisotropy not supported, ignoring --aniso\n");
   }
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-  dci.queueCreateInfoCount=1; dci.pQueueCreateInfos=&qci; dci.pEnabledFeatures=&feats;
+  dci.queueCreateInfoCount=1; dci.pQueueCreateInfos=queues; dci.pEnabledFeatures=&feats;
+  if(doP2 && !p2::configure(qfs,queues,dci)){
+    fprintf(stderr,"SKIP: queue topology unavailable for %s\n",p2::test.name.c_str());
+    vkDestroyInstance(C.inst,nullptr);
+    return 77;
+  }
   VkPhysicalDeviceShaderClockFeaturesKHR clockFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR};
   const char* clockExt=VK_KHR_SHADER_CLOCK_EXTENSION_NAME;
   if(sampleClock){
@@ -748,7 +794,7 @@ int main(int argc,char**argv){
   pci.queueFamilyIndex=C.qfam; pci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   VK_CHECK(vkCreateCommandPool(C.dev,&pci,nullptr,&C.pool));
   if(doOverlap || doBaseline){
-    bool ok=doOverlap?overlap::run():doP1?p1::run():baseline::run();
+    bool ok=doOverlap?overlap::run():doP1?p1::run():doP2?p2::run():baseline::run();
     vkDestroyCommandPool(C.dev,C.pool,nullptr);
     vkDestroyDevice(C.dev,nullptr);
     vkDestroyInstance(C.inst,nullptr);

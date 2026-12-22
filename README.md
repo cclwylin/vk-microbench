@@ -190,6 +190,54 @@ Without readback it is null. Both modes leave `results` empty.
 - Inspect the generated ISA and simulator counters to confirm actual register
   use, branch execution, eviction and hardware instruction selection.
 
+## P2 simulator workloads
+
+The [P2 plan](plan.md#p2-執行入口) adds **82 cases** covering topics 30–40.
+P0, P1 and P2 together list 373 fixed cases. The default rate sweep is
+unchanged. Use a fresh output directory for each run.
+
+```sh
+./build/vk-microbench --list-p2
+./build/vk-microbench --test p2 --op 32-read-vs --verify --json check.json
+python3 tools/p2.py --id 30 --id 34
+python3 tools/p2.py --run --out p2-captures
+python3 tools/p2.py --run --verify --out p2-checks
+```
+
+| ID | Cases | Controlled workload |
+|---|---:|---|
+| 30 | 9 | Four frames. Balance VS, PS and CS at 8, 32 or 128 iterations, or vary one stage with the others at 32. |
+| 31 | 12 | A is compute, B is graphics. Reverse AB/BA in one submit or across adjacent frame submits. Pair ALU/ALU, streaming reads/ALU and streaming reads/texture sampling. |
+| 32 | 6 | Compare no barrier, CS to VS or PS execution barriers and ALL_COMMANDS. Two more cases consume CS output in VS or PS with a buffer memory barrier. |
+| 33 | 6 | Single queue, two queues in one family, or dedicated compute. Compare independent work with a CS to PS semaphore dependency. |
+| 34 | 4 | Eight frame submits using one to four resource slots. Wait on the slot fence only before reuse. |
+| 35 | 4 | Draw 32 strips. Rebind the same pipeline, alternate pipelines, alternate descriptor sets or change push constants. |
+| 36 | 3 | Dispatch 262144 invocations in 1, 4 or 16 disjoint chunks. Submit a 4×4 draw after the first chunk within the same command buffer. |
+| 37 | 4 | Copy 4 MiB on the graphics or a transfer-only queue. Compare independent rendering and PS consumption after a semaphore wait. |
+| 38 | 18 | Cluster or distribute 16 right triangles. Vary leg length by −1, 0 or +1 pixel around 16, 32 and 64 pixels. |
+| 39 | 13 | CLEAR or LOAD, one or two passes, 1× STORE or 4× STORE/DONT_CARE, plus transient 4× MSAA. Always store the resolve. |
+| 40 | 3 | Fill a 256² RGBA8 target with a solid, gradient or deterministic pseudorandom pattern. |
+
+For simulator captures, omit `--verify`. The JSON gives the zero-based first
+`workload_submit` and the number of `workload_submits` in host submission order.
+Exclude earlier setup and later verification work. Topics 33 and 37 issue
+two submits in one logical frame, producer first. Topic 31 uses one submit
+per logical frame. No timestamps or clock samples are collected. A simulator
+with the relevant models is needed to observe overlap, tiling or compression.
+
+For functional testing, `--verify` compares output buffers and RGBA pixels
+with CPU references after the batch drains. Topic 34 checks the final frame
+in each slot. Topic 39 checks both untouched and redrawn stripes, using the
+resolved image for MSAA. Topic 32 also emits a color checksum. Run with the
+Khronos validation layer and synchronization validation as described in
+[Tests](#tests).
+
+The runner reports unsupported queue configurations as skips (binary exit 77).
+On a single universal queue, four topic 33 cases and two topic 37 cases skip.
+Use `--require-all` to fail the run on any skip. Cross-family output buffers use
+concurrent sharing. Queue availability alone cannot establish physical engine
+concurrency.
+
 ## Cross-frame overlap
 
 Capture the entire run, including every queue submit. There is no swapchain

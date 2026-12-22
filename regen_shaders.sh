@@ -43,3 +43,9 @@ generate p1_graphics_spv.h "kFetch1 fetch.vert -DATTR=1 -Os" "kFetch2 fetch.vert
   "kLayer2 layers.frag -DMRT=2 -Os" "kLayer4 layers.frag -DMRT=4 -Os" \
   "kKill layers.frag -DMRT=1 -DKILL -Os" "kDepth layers.frag -DMRT=1 -DDEPTH -Os" \
   "kSampling sampling.frag -Os"
+generate p2_spv.h "kScheduleVS schedule.vert -Os" "kConsumeVS schedule.vert -DCONSUME -Os" \
+  "kSchedulePS schedule.frag -Os" "kConsumePS schedule.frag -DCONSUME -Os" \
+  "kTexturePS schedule.frag -DSAMPLE -Os" "kStatePS schedule.frag -DSTATE -Os" \
+  "kAlternatePS schedule.frag -DSTATE -DALTERNATE -Os" \
+  "kScheduleCS schedule.comp -Os" "kStreamCS schedule.comp -DMEMORY -Os" \
+  "kTileVS tile.vert -Os" "kTilePS tile.frag -Os"
