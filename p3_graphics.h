@@ -68,10 +68,10 @@ static bool varying(Manifest& m){
 static void transition(VkCommandBuffer cb,Image image,VkImageAspectFlags aspect,
                        VkImageLayout from,VkImageLayout to,
                        VkPipelineStageFlags src,VkPipelineStageFlags dst,
-                       VkAccessFlags write,VkAccessFlags read){
+                       VkAccessFlags write,VkAccessFlags read,uint32_t layers=1){
   VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
   b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
-  b.image=image.img; b.subresourceRange={aspect,0,1,0,1};
+  b.image=image.img; b.subresourceRange={aspect,0,1,0,layers};
   b.oldLayout=from; b.newLayout=to;
   b.srcAccessMask=write; b.dstAccessMask=read;
   vkCmdPipelineBarrier(cb,src,dst,0,0,nullptr,0,nullptr,1,&b);

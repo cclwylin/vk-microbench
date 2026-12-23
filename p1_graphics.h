@@ -10,14 +10,19 @@ static std::vector<uint8_t> readColor(Target& t,uint32_t attachment){
                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   auto cb=beginCmd();
   VkImageMemoryBarrier image{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-  image.oldLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  image.oldLayout=t.colorLayout;
   image.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   image.image=t.output(attachment).img;
   image.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
   image.srcQueueFamilyIndex=image.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
   image.srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
   image.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
-  vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+  VkPipelineStageFlags src=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  if(t.colorLayout==VK_IMAGE_LAYOUT_GENERAL){
+    src|=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    image.srcAccessMask|=VK_ACCESS_SHADER_READ_BIT;
+  }
+  vkCmdPipelineBarrier(cb,src,VK_PIPELINE_STAGE_TRANSFER_BIT,
                        0,0,nullptr,0,nullptr,1,&image);
   VkBufferImageCopy copy{};
   copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};

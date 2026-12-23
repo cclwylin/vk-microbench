@@ -1,0 +1,14 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "schedule.glsl"
+
+layout(local_size_x=64) in;
+layout(binding=0) uniform sampler2D colorImage;
+layout(std430,binding=1) writeonly buffer History { uint history[]; };
+
+void main(){
+  uint id=gl_GlobalInvocationID.x;
+  ivec2 pixel=ivec2(id%256u,id/256u);
+  uint color=packUnorm4x8(texelFetch(colorImage,pixel,0));
+  history[id]=chain(color^(id+pc.frame),pc.cs);
+}

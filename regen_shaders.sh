@@ -77,3 +77,21 @@ generate p4_compute_spv.h "kP4Gap p4_compute.comp -DGAP -Os" \
   "kP4Stencil p4_compute.comp -DSTENCIL -Os" "kP4Merge p4_compute.comp -DMERGE -Os"
 generate p4_graphics_spv.h "kP4Gather p4_graphics.frag -DGATHER -Os" \
   "kP4Fetch p4_graphics.frag -Os" "kP4Blocks p4_graphics.frag -DBLOCKS -Os"
+
+generate p5_schedule_spv.h "kP5History p5_history.comp -Os" "kP5ConsumeBothPS p5_schedule.frag -Os"
+set -- "kP5Exit p5_compute.comp -DEXIT_MASK -Os" "kP5Halve p5_compute.comp -DHALVE -Os" \
+  "kP5Stride p5_compute.comp -DSTRIDE -Os" \
+  "kP5Subgroups p5_compute.comp -DSUBGROUPS --target-env vulkan1.1 -Os"
+for n in 1 2 4 8 16 32; do
+  set -- "$@" "kP5Ahead$n p5_compute.comp -DAHEAD=$n -Os"
+done
+generate p5_compute_spv.h "$@" "kP5Direct p5_compute.comp -DTRANSPOSE -Os" \
+  "kP5Shared p5_compute.comp -DTRANSPOSE -DSHARED -Os" \
+  "kP5Reuse p5_compute.comp -DREUSE -Os" "kP5Atomic p5_compute.comp -DATOMIC -Os" \
+  "kP5Produce p5_compute.comp -DPRODUCE -Os" "kP5Consume p5_compute.comp -DCONSUME -Os" \
+  "kP5Sector p5_compute.comp -DSECTOR -Os"
+generate p5_graphics_spv.h "kP5Instance16 p5_graphics.vert -DATTRS=1 -Os" \
+  "kP5Instance64 p5_graphics.vert -DATTRS=4 -Os" "kP5Vertex16 p5_graphics.vert -DATTRS=1 -DVERTEX -Os" \
+  "kP5Vertex64 p5_graphics.vert -DATTRS=4 -DVERTEX -Os" "kP5Flat p5_graphics.frag -DFLAT -Os" \
+  "kP5Mask p5_graphics.frag -DMASK -Os" "kP5Inspect p5_graphics.frag -DINSPECT -Os" \
+  "kP5Array p5_graphics.frag -Os" "kP5Atlas p5_graphics.frag -DATLAS -Os"

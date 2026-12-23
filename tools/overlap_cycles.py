@@ -43,6 +43,19 @@ def duration(intervals):
     return sum(end-start for start, end in intervals)
 
 
+def same_core_overlap(a, b):
+    spans = (span for core in a.keys() & b.keys()
+             for span in intersection(a[core], b[core]))
+    return duration(merge(spans))
+
+
+def issue_metrics(left, right, cores_a, cores_b):
+    x, y = duration(left), duration(right)
+    shared = duration(intersection(left, right))
+    pct = round(100*shared/min(x, y), 6) if x and y else "N/A"
+    return x, y, shared, pct, same_core_overlap(cores_a, cores_b)
+
+
 def read_rows(stream, columns):
     reader = csv.DictReader(stream)
     if not reader.fieldnames or not set(columns).issubset(reader.fieldnames):
@@ -91,14 +104,9 @@ class Run:
                 for prev, nxt in itertools.product(STAGES, repeat=2):
                     a, b = (frame, prev), (frame+delta, nxt)
                     left, right = self.union.get(a, []), self.union.get(b, [])
-                    x, y = duration(left), duration(right)
-                    shared = duration(intersection(left, right))
                     cores_a, cores_b = self.events.get(a, {}), self.events.get(b, {})
-                    same = merge(span for core in cores_a.keys() & cores_b.keys()
-                                 for span in intersection(cores_a[core], cores_b[core]))
-                    pct = round(100*shared/min(x, y), 6) if x and y else "N/A"
-                    row = [self.name, frame, frame+delta, prev, nxt, x, y, shared, pct,
-                           duration(same), self.length or ""]
+                    row = [self.name, frame, frame+delta, prev, nxt,
+                           *issue_metrics(left, right, cores_a, cores_b), self.length or ""]
                     if deltas is not None:
                         row.extend([delta, frame+delta])
                     yield row
@@ -147,6 +155,16 @@ class Run:
         if self.length is not None and ordered[-1][0]-self.first > self.length:
             raise ValueError(f"{self.name}: batch_cycles shorter than issue-to-completion span")
         result["completions"] = [dict(frame_id=f, completion_cycle=c) for c, f in ordered]
+        # Earliest possible in-order delivery, separate from completion rank.
+        delivery = result["in_order"] = []
+        previous = None
+        for frame in self.frames:
+            cycle = completions[frame]
+            ready = cycle if previous is None else max(cycle, previous)
+            delivery.append(dict(frame_id=frame, completion_cycle=cycle, in_order_cycle=ready,
+                                 in_order_wait_cycles=ready-cycle,
+                                 in_order_gap_cycles=None if previous is None else ready-previous))
+            previous = ready
         result["last_issue_to_completion_cycles"] = ordered[-1][0]-self.last
         if self.length is not None:
             result["frames_per_batch_cycle"] = len(ordered)/self.length
@@ -181,10 +199,11 @@ def read_runs(stream, serial=False):
             for run, events in runs.items()}
 
 
-def read_completions(stream):
+def read_completions(stream, require_frame_pair=False):
     """Each command ends at an exclusive boundary. Use the last one per frame."""
     runs = defaultdict(dict)
     seen = set()
+    pairs = defaultdict(list)
     for line, row in read_rows(stream, COMMANDS):
         frame, index, cycle = (int(row[key]) for key in ("frame_id", "command_index", "completion_cycle"))
         if frame < 0 or index < 0 or cycle < 0:
@@ -193,8 +212,15 @@ def read_completions(stream):
         if key in seen:
             raise ValueError(f"line {line}: duplicate command completion")
         seen.add(key)
+        if require_frame_pair:
+            pairs[row["run_id"], frame].append((key[1:3], index))
         completed = runs[row["run_id"]]
         completed[frame] = max(completed.get(frame, 0), cycle)
+    for (name, frame), commands in pairs.items():
+        # Topic 73 has exactly one draw followed by one dispatch per buffer.
+        if (len(commands) != 2 or commands[0][0] != commands[1][0]
+                or {index for _, index in commands} != {0, 1}):
+            raise ValueError(f"{name}: expected both topic 73 commands for frame {frame}")
     return runs
 
 
@@ -202,6 +228,29 @@ def analyze(stream, serial=False, deltas=None):
     """Preserve the adjacent-frame row format unless deltas are explicit."""
     for run in read_runs(stream, serial).values():
         yield from run.overlap(deltas)
+
+
+def compare_spike(summaries, reference):
+    """Compare topic 73 timelines relative to the last frame before the spike."""
+    if reference not in summaries or len(summaries) < 2:
+        raise ValueError("need a reference run and at least one other run")
+    for name, result in summaries.items():
+        rows = result["in_order"]
+        if [r["frame_id"] for r in rows] != list(range(32)):
+            raise ValueError(f"{name}: spike comparison needs frames 0..31")
+    base = summaries[reference]["in_order"]
+    for name, result in summaries.items():
+        if name == reference:
+            continue
+        rows = result["in_order"]
+        shift = rows[7]["in_order_cycle"] - base[7]["in_order_cycle"]
+        last = None
+        for row, control in zip(rows, base):
+            delta = row["in_order_cycle"] - control["in_order_cycle"] - shift
+            row["delay_vs_reference_cycles"] = delta
+            if row["frame_id"] >= 8 and delta > 0:
+                last = row["frame_id"]
+        result.update(reference_run=reference, last_delayed_frame=last, still_behind=last == 31)
 
 
 def main():
@@ -212,9 +261,12 @@ def main():
     parser.add_argument("--timeline", type=Path, help="write active frame counts per interval to CSV")
     parser.add_argument("--summary", type=Path, help="write per-run activity statistics to JSON")
     parser.add_argument("--completions", type=Path, help="add command completion CSV data to --summary")
+    parser.add_argument("--reference", help="topic 73 uniform run ID for frame-7 aligned delay comparisons")
     args = parser.parse_args()
     if args.completions and not args.summary:
         parser.error("--completions requires --summary")
+    if args.reference is not None and not args.completions:
+        parser.error("--reference requires --completions and --summary")
     paths = [Path(args.csv_file.name), args.timeline, args.summary, args.completions]
     paths = [p.resolve() for p in paths if p]
     if len(set(paths)) != len(paths):
@@ -226,7 +278,7 @@ def main():
         completions = {}
         if args.completions:
             with args.completions.open(encoding="utf-8-sig") as stream:
-                completions = read_completions(stream)
+                completions = read_completions(stream, require_frame_pair=args.reference is not None)
             if runs.keys() != completions.keys():
                 raise ValueError("completion run IDs differ from issue trace")
         if args.timeline or args.summary:
@@ -234,6 +286,8 @@ def main():
         if args.summary:
             summaries = {name: run.summary(intervals[name], completions.get(name))
                          for name, run in runs.items()}
+            if args.reference is not None:
+                compare_spike(summaries, args.reference)
             args.summary.write_text(json.dumps(summaries, indent=2)+"\n", encoding="utf-8")
         if args.timeline:
             with args.timeline.open("w", encoding="utf-8", newline="") as stream:

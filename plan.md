@@ -6,7 +6,7 @@
 
 ## 總數與原有測項
 
-**P0～P4 共 72 個測試主題、570 組固定設定，均已實作。** P0 有 95 組、P1 有 196 組、P2 有 82 組、[P3](#p3-找出跨幀重疊的限制與瓶頸) 有 90 組、[P4](#p4-穩態吞吐跨幀相依與硬體利用率) 有 107 組。這是五份 runner 預設清單的總數，可執行的組數取決於裝置能力。
+**P0～P5 共 88 個測試主題、676 組固定設定，均已實作。** P0 有 95 組、P1 有 196 組、P2 有 82 組、[P3](#p3-找出跨幀重疊的限制與瓶頸) 有 90 組、[P4](#p4-穩態吞吐跨幀相依與硬體利用率) 有 107 組、[P5](#p5-跨幀延遲與資料重用) 有 106 組。這是六份 runner 預設清單的總數，可執行的組數取決於裝置能力。
 
 **原始測試與跨幀對照**共 23 組，含原本 19 組與 4 組跨幀對照。預設 `--test all` 仍只跑原本的 19 組。跨幀的九格是每對 frame 的觀察值，毋須為每格另跑一次。
 
@@ -107,6 +107,22 @@ python3 tools/p4.py --run --verify --out p4-checks
 - 擷取時省略 `--verify`。每組只送一次固定批次，不校正、不查時間。從 JSON 的 `workload_submit` 起算，取 `workload_submits` 次提交。功能驗證會在工作結束後另外回讀。
 - 第 57～60 項的 `command_map` 記錄每個 draw、dispatch 的邏輯幀、提交和命令位置。第 59 項另記 `strip`。第 60 項可在一次提交內含多幀，需依對應表還原。分析方式見[第 4 節](#4-counter-與結果格式)。
 - 第 62 項和第 63 項的 ballot 組需要 Vulkan 1.1 compute subgroup。第 65 項 texel 組要能讀 RGBA32_UINT，第 69 項要能上傳 D32，第 72 項依格式檢查取樣和過濾支援。缺少功能時回傳 77，runner 標示跳過原因。加 `--require-all` 可要求全部支援。
+
+### P5 執行入口
+
+第 73～88 項共 106 組。先錄第 73、74 項，檢查單幀突發負載和跨幀歷史資料的影響，再用第 77、84 項查同一個 wave 內的工作差異與 cache 填入範圍。
+
+```sh
+./build/vk-microbench --list-p5
+./build/vk-microbench --test p5 --op 74-ps-image-history --json feedback.json
+python3 tools/p5.py --id 73 --id 74 --id 77 --id 84 --run --out p5-first
+python3 tools/p5.py --id 75 --id 76 --run --out p5-traces
+python3 tools/p5.py --run --verify --require-all --out p5-checks
+```
+
+- 每組只執行一批工作。擷取時省略 `--verify`，以 JSON 的 `workload_submit` 和 `workload_submits` 取出工作區間。第 74 項的 32 次上傳、第 87 項回讀四個 sample 的驗證 pass 都在區間外。
+- 第 74 項名稱依序標示讀歷史資料的 stage、CS 的影像來源、下一幀的歷史來源。例如 `74-ps-image-history` 兩段都讀實際輸出，`74-ps-copy-history` 只有 CS 讀預填影像，`74-ps-copy-copy` 兩段都讀副本。
+- 第 78 項的 subgroup 組需 Vulkan 1.1 compute subgroup 的 BASIC 和 ARITHMETIC，另兩種 shared 路徑可獨立執行。第 87 項需可取樣的 4× RGBA8 color attachment。不支援時程式回傳 77，runner 會列出原因。省略 `--require-all` 可允許跳過。
 
 ## 1. 先跑這四筆
 
@@ -357,6 +373,87 @@ python3 tools/p4.py --run --verify --out p4-checks
 - 先按每組比對命令數、實際 invocation、有效 bytes 與輸出。硬體功能不支援時記為跳過並保存原因。欠缺可觀測事件時記 N/A，保留能驗證的功能結果。
 - `tests/issue_cycles.py` 用合成資料檢查跨距、活躍幀數與亂序完成。開啟 `VK_MICROBENCH_DEVICE_TESTS` 時，CTest 的 `simulator-p4` 會跑整份 P4 清單並核對回讀結果、工作量和命令對應。
 
+### P5 跨幀延遲與資料重用
+
+第 57 項用相同負載觀察穩態，第 58 項改變 CS 寫入到下一次讀取的距離。P5 想知道某一幀突然變重會拖慢後面幾幀，以及繪圖結果經 CS 處理再回到下一幀時，哪些工作仍有機會重疊。
+
+建議先跑 **73、74、77、84，共 30 組**。前兩項直接看跨幀效果，後兩項分別檢查同一個 wave 內的迴圈長度差異，以及取回一筆資料後，附近哪些位址也能命中。這四項只需一條支援 graphics 和 compute 的 queue。
+
+| ID | 要回答的問題 | 組數 |
+|---|---|---:|
+| 73–76 | 延遲會傳多遠，哪些相依可以晚一點等？ | 30 |
+| 77–80 | 有效工作量相同時，哪些 lane 在等待，哪些請求能提早發出？ | 25 |
+| 81–84 | 資料留在 cache 多久，一次搬移能供多少次存取使用？ | 29 |
+| 85–88 | 重複的頂點資料、局部重畫和取樣位置如何改變實際流量？ | 22 |
+| 合計 | 16 個主題 | **106** |
+
+#### 73–76　單幀突發負載與跨幀資料相依
+
+| ID | 組數 | 測法與對照 | 要看的數據 |
+|---|---:|---|---|
+| 73 | 8 | 沿用第 57 項的 32 幀、獨立資源與 draw → dispatch。均勻組每幀 VS / PS / CS 各做 36 步。其餘三組只改其中一個 stage，幀 0～7 仍做 36 步，幀 8 做 128 步，幀 9～31 各做 32 步。四種各跑自由排程與幀間 serial | 突發前後每幀的完成時間、按幀序等待的週期、K≥2 的比例、九格 overlap、整批週期 |
+| 74 | 8 | 16 幀，每幀 draw 寫入影像 Aₙ，CS 讀圖產生歷史資料 Hₙ，下一幀的 VS 或 PS 讀 Hₙ。兩段讀取各選實際輸出或預填等值副本，合計 2×2×2 | color store 至 CS 首讀、CS 寫入至下幀首讀、VS 與前幀 CS 交集、完成間距、外存 bytes |
+| 75 | 6 | 同一個 CS 後接 8 個 draw，各有獨立色彩影像。只有第 2 / 5 / 8 個 draw 的 PS 讀 CS 寫入的 SSBO，其餘讀預填副本。各比較在第一個 draw 前或實際消費者前放一次相同的 CS → PS buffer barrier | 消費前獨立 PS 與 CS 的交集、第一個 PS 首發、真正消費者的等待、尾端完成時間 |
+| 76 | 8 | 兩個獨立 CS 各寫一份 SSBO，供同一個 draw 的 VS、PS 使用。調換兩個 CS 的命令順序。兩個 CS 的步數按命令順序取 (68,68) 或 (8,128)。各比較第一個 buffer 的 barrier 放在兩個 CS 之間或第二個 CS 之後 | 第一個輸入就緒至消費的間隔、VS 與第二個 CS 的交集、PS 首發、兩個 CS 的實際完成順序 |
+
+**第 73 項要保留幀序與完成順序**
+
+- 幀從 0 編號。前 8 幀負載一致，同一 stage 的同一邏輯位置在 32 幀共做 `36×32 = 8×36 + 128 + 23×32 = 1,152` 步。所有組沿用相同的頂點數、覆蓋率、dispatch 大小和每幀一次 submit。CPU 依每幀實際步數重算色彩影像與 CS 輸出。
+- 令 Cᵢ 為幀 i 所有工作命令完成時間的最大值。若需按幀序交付，最早可交付時間為 `Pᵢ = max(C₀,…,Cᵢ)`。記錄 `Pᵢ − Cᵢ` 和 `Pᵢ − Pᵢ₋₁`，尤其是幀 8、9、10、12、16。這是模擬的依序交付限制，測試沒有 present。
+- 例如 C 為 `[10,40,25,33,50]` 時，P 應為 `[10,40,40,40,50]`，兩幀提前完成卻分別多等 15、7 cycles。以幀 7 的 P 為各組原點，逐幀比較突發組與同排程均勻組的交付時間差。記錄最後一個落後的幀，若幀 31 仍落後就標示觀測結束時尚未追上。這裡測的是等量工作重新分配後的追趕情形，幀 9 起負載較輕。只有 issue 資料時，交付指標列為 N/A。
+
+**第 74～76 項的同步與驗證**
+
+- 第 74 項每幀各用獨立的 256² RGBA8 色彩影像和 65,536 個 uint 的 SSBO。從預填的 H₋₁ 開始，用 CPU 遞迴產生每幀參考圖和歷史資料。VS 以格子編號取值，PS 以像素編號取值。所有組都預備完整副本、保留實際寫入和 STORE，僅在同一消費 stage 內比對四組結果。兩段都使用實際輸出時，應有 16 筆圖到 CS、15 筆 CS 到下一幀的相依。
+- 色彩影像在工作期間維持 GENERAL。圖到 CS 使用 `COLOR_ATTACHMENT_OUTPUT / COLOR_ATTACHMENT_WRITE → COMPUTE_SHADER / SHADER_READ`，歷史資料使用 `COMPUTE_SHADER / SHADER_WRITE → VS 或 PS / SHADER_READ`。預填副本在批次前初始化。讀副本的組別可能提前讀取，保留帶正負號的「首讀時間 − 實際輸出最後寫入時間」。只有 trace 明確記載阻塞的區間才算等待，另報告改讀副本引起的 cache 差異。
+- 第 75、76 項各用一次 submit，逐一核對所有 CS 輸出與色彩影像。第 75 項每個 draw 各用一個 render pass，barrier 放在 pass 外。只在同一消費位置比較兩種放法，核對其餘七個 draw 的讀取量也相同。
+- 第 76 項兩個 CS 各有 65,536 個 invocation，合計每個位置做 136 步。兩種放法都發出兩次 barrier，第二次固定在第二個 CS 後。每次都限定對應的 buffer 與消費 stage，保留 SHADER_WRITE → SHADER_READ。buffer 範圍限制資料可見性，執行相依仍可能等到先前同 stage 的其他命令。
+
+#### 77–80　有效 lane、歸約與提早載入
+
+| ID | 組數 | 測法與對照 | 要看的數據 |
+|---|---:|---|---|
+| 77 | 4 | 256 個 workgroup，每組 64 個 invocation。均勻組各做 64 步整數遞推。其餘各有一半做 16 步、一半做 112 步，長工作按連續半組、偶數位置或固定置換分配 | 每輪有效 lane mask、每個 wave 最後退出的 lane、每千次有效更新的發射數和週期 |
+| 78 | 6 | 256 個 workgroup，每組 64 個 invocation 將 64 或 256 個 uint 加總。比較 shared 連續半組合併、shared 交錯索引合併、subgroupAdd 後合併各組小計 | 各層有效 lane、shared bank replay、barrier 等待、實際加法數、每個輸入的週期 |
+| 79 | 6 | 16,384 個 invocation 各依序消費 64 筆 SSBO 資料，位址為 `j×16384 + id`（以 word 計）。先載入 1 / 2 / 4 / 8 / 16 / 32 筆，之後每消費一筆補一筆，直到讀完 | 實際在途載入數、load 到使用的指令距離、暫存器數、spill、resident waves、等待週期 |
+| 80 | 9 | 將 1024² uint 矩陣轉置到另一個 buffer。每組 8×8 個 invocation 分工處理 T×T 區塊，T 取 8 / 16 / 32。各做直接轉置、`shared [T][T]`、`shared [T][T+1]` 三路 | 全域讀寫 sectors、shared bank conflict、同步與駐留成本、有效 bytes/cycle |
+
+- 第 77 項每組皆為 4,096 步。第 14 項改分支方向，第 43 項改不同組的負載，此處只改同組內各 invocation 的退出時間。以 local ID 驗證逐筆結果，另從 trace 取得實際 wave 分組。
+- 第 78 項每人先加總 1 或 4 筆。兩種 shared 路徑都做 6 輪，分別讓有效索引範圍逐輪減半或索引間距逐輪加倍，每輪都讓全組通過 barrier。第三路由每個 subgroup 選一人寫入小計，全組同步後由 local ID 0 加總。先查 compute subgroup 的 BASIC 和 ARITHMETIC 支援。各組以 CPU 模 2³² 的總和驗證。
+- 第 79 項以 `x = 33×x + value` 逐筆累積 uint，讓 CPU 能核對消費順序。第 61 項只有一次載入，此處要檢查同時保留多筆資料是否抵消等待。以實際 ISA 核對載入順序與暫存器配置。第 80 項三路全域資料各讀寫 4 MiB，逐元素驗證 `out[y,x] = in[x,y]`，另計 shared 流量。
+
+#### 81–84　資料重用、原子操作與 cache 填入範圍
+
+| ID | 組數 | 測法與對照 | 要看的數據 |
+|---|---:|---|---|
+| 81 | 9 | A、B 為等大且不相交的工作集，大小取 64 KiB / 512 KiB / 4 MiB。各跑 A→A→B、A→B→A、B→A→A。每段單一 lane 沿相依鏈走過該集合所有 64 B line 一次 | 第二次讀 A 的各層命中率、eviction、TLB miss、cycles/load，分段報告 |
+| 82 | 4 | 4,096 個 invocation 各自對一個獨占 uint 做 32 次 atomicAdd。每組 64 個 invocation，組內相鄰 local ID 的 counter 間距取 1 / 4 / 16 / 64 words，保持 16 KiB 工作集 | 每條 line 的 atomic 排隊、同時服務的不同位址數、每千次更新的交易與週期 |
+| 83 | 6 | CS₀ 寫出 64 KiB / 1 MiB / 8 MiB 的 Y，CS₁ 依相同索引讀 Y 或預填等值的 X，再寫入獨立輸出。兩路皆在 Y 上放相同的 CS 寫 → CS 讀 barrier | 寫後讀的命中層級、回寫與重新載入 bytes、barrier 完成至首讀的間隔、消費端週期 |
+| 84 | 10 | 256 或 4,096 個 workgroup 各開一個 lane，第一次從各自 128 B 區塊的起點讀 4 B。第二次選同一區塊的 +0 / 4 / 16 / 32 / 64 B 其中一個位移讀 4 B | 首次填入的 sector 和 bytes、第二次讀取額外請求數、命中層級、下層流量與延遲 |
+
+- 第 81 項 A、B 各自形成閉環，三個 dispatch 之間使用相同的 CS → CS 執行相依。固定各環的起點與走訪次序，逐段核對累積值。比較 A→B→A 和 B→A→A 時，第二次 A 都在第三段，便於隔離中間插入 B 的效果。
+- 第 82 項令 `s` 為間距、`q = 4096 / s`，索引為 `(id % q) × s + floor(id / q)`。每組都應恰好覆蓋 4,096 個位置，各從 0 加到 32。與第 64 項對照，可分開看多個 lane 更新同一位址，以及不同位址共用一條 line 的情形。
+- 第 83 項兩路都配置並初始化 X，核對 Y 和最終輸出。第 84 項兩次讀取分屬不同 dispatch，間隔固定的 CS → CS 執行相依，按相同固定置換安排區塊，分開回讀兩份結果。先用 +0 確認是否留在 cache，再看其他位移。若前後落在不同核心、期間有逐出或預取，須分組解讀。不能只憑延遲跳變推定 line 大小。
+
+#### 85–88　局部重畫、樣本遮罩與紋理配置
+
+| ID | 組數 | 測法與對照 | 要看的數據 |
+|---|---:|---|---|
+| 85 | 4 | 一次非索引 draw 畫 256 個 16² 方格。每格 16 / 64 B 屬性，比較 256 個 instance 各畫 6 頂點、每格一筆屬性，以及單一 instance 畫 1,536 頂點、每格六份逐頂點副本 | 實際 VS invocations、頂點屬性請求、fetch bytes、資料重用與等待 |
+| 86 | 6 | 預填 256² RGBA8，LOAD / STORE。固定全螢幕三角形與 128² scissor，左上角取 (0,0)、(1,1)、(8,8)。各比較 renderArea 等於 scissor 或整張圖 | 實際載入、修改、存回的 tile 數與 bytes，邊界 tile 的額外流量 |
+| 87 | 6 | 固定 4× MSAA，清黑後畫白色全螢幕三角形。遮罩取 0x1 / 0x5 / 0xf，各比較 pipeline 的 pSampleMask 和 PS 輸出 gl_SampleMask[0] | PS invocations、前後段 coverage mask、各 sample 寫入量、每個有效 sample 的週期 |
+| 88 | 6 | 同一份 R32_UINT 資料存為 16 層 64² 的 2D array 或 4×4 拼成的 256² atlas。各用 64² 區塊、逐列換層、逐欄換層三種順序做 mip 0 texelFetch | 每個 wave 涉及的層數、取樣交易、texture cache 與 TLB miss、有效 bytes/cycle |
+
+- 第 85 項兩路都送出 1,536 個頂點。方格編號分別取 `gl_InstanceIndex` 或 `gl_VertexIndex / 6`。所有屬性分量都參與 flat 整數校驗值，逐格比色。另記 instance 切換與 VS 指令數，避免將兩路差異全歸給 vertex fetch。
+- 第 86 項背景圖樣與新顏色保證不同。確認恰有 16,384 個像素改變，其餘 49,152 個不變。記錄 render area granularity，另從 simulator 查實際 tile 尺寸。
+- 第 87 項關閉 sample shading、alpha-to-coverage 和深度測試。PS 輸出遮罩時讓 pipeline 全開。僅在驗證時以 sampler2DMS 逐像素讀回四個 sample，按 bit 檢查黑白。先確認裝置支援可取樣的 4× 色彩影像。
+- 第 88 項每組恰好讀遍 65,536 個 texel 各一次，每條路徑只用一個 descriptor。逐列時令 `layer = y % 16`、`i = 256×floor(y/16) + x`，逐欄時令 `layer = x % 16`、`i = 16×y + floor(x/16)`。層內座標取 `(i % 64, floor(i/64))`，依層和座標產生唯一值逐像素驗證。
+
+**P5 實作與驗收條件**
+
+- 固定每組工作量與 seed。Mesa 26.2.2 只做 CPU 參考值比對、Khronos validation 和同步驗證。擷取時排除初始化和驗證回讀，不加 timestamp query、shader clock 或量測用等待。所有效能結論使用 simulator 的 cycle 與事件。
+- 功能或裝置限制不符時列為跳過並保留原因。缺少可觀測事件時填 N/A。cache 測試要記錄初始狀態、實際位址映射和請求抵達順序，無法確認的硬體機制保留為待驗證假設。
+
 ## 3. 第一輪怎麼排
 
 | 順序 | 建議實驗 | 這輪要回答的問題 |
@@ -367,6 +464,7 @@ python3 tools/p4.py --run --verify --out p4-checks
 | D | 30、31、32，其他依瓶頸選擇 | 能否用單元基準解釋混合負載？哪個相依性或資源讓重疊消失？ |
 | E | 41、42、43、49 | 是相依範圍過大、共用資源競爭、工作分配不均，還是可並行的記憶體請求太少？ |
 | F（P4） | 57、58、61、68 | 遠距跨幀重疊能否持續？等待源自同步位置、載入相依，還是重複的記憶體請求？ |
+| G（P5） | 73、74、77、84 | 單幀延遲傳多遠？歷史資料限制哪些階段？同一個 wave 與同一條 cache line 內有多少有效工作？ |
 
 **現有三項 rate 測試的注意事項**
 
@@ -386,6 +484,21 @@ python3 tools/p4.py --run --verify --out p4-checks
 | Stage | frame、VS / PS / CS、issue cycle、core ID、執行指令數 | wave ID、active lane mask、resident / ready waves、stall reason |
 | Memory | L1 / L2 requests 與 misses、DRAM read / write bytes | latency histogram、未完成請求數、TLB、bank、壓縮事件 |
 | Graphics | input / culled primitives、covered samples、PS invocations、color / depth writes | binning、tile traffic、Early-Z、helper lanes、resolve |
+
+**P5 跨幀與同幀分析**
+
+```sh
+python3 tools/overlap_cycles.py issues73.csv --deltas 1,2,4 --reference uniform \
+  --completions commands73.csv --summary spike.json --timeline active73.csv > overlap73.csv
+python3 tools/command_cycles.py p5-traces/75-draw5-late.json issues75.csv > pairs75.csv
+python3 tools/command_cycles.py p5-traces/76-vs-first-skew-early.json issues76.csv > pairs76.csv
+```
+
+第 73 項將同一排程的均勻組和突發組放入同一份 issue CSV，另將所有命令的完成事件按相同的 `run_id` 放入完成 CSV。範例的均勻組 ID 是 `uniform`。指定 `--reference` 後，工具以各自幀 7 的依序交付時間為原點，輸出逐幀的 `delay_vs_reference_cycles`、最後落後的 `last_delayed_frame` 和批次結束時的 `still_behind`。未提供完成事件時省略 `--reference` 和 `--completions`，保留 `--summary` 分析發射資料。
+
+- 第 73～76 項沿用第 57～60 項的 `command_map`，另記各命令的角色、輸入來源、相依的命令和消費 stage。第 73 項要將完成事件按 `frame_id` 還原，另存每幀的 `completion_cycle`、`in_order_cycle`、`in_order_wait_cycles` 和 `in_order_gap_cycles`，見摘要的 `in_order` 陣列。
+- 第 75、76 項是同幀命令間的交集，需在 issue 事件補上 `command_buffer_id`、`command_index`，配合 `run_id`、`submit_id` 找到指定的 draw 或 dispatch，再按命令和 stage 計算。`tools/command_cycles.py` 讀取單組 manifest 和該組的 issue CSV，輸出每個 CS 對 VS、PS 的交集。`reads_dispatch` 表示該 stage 直接讀取該 dispatch 的輸出。第 75 項另有 `before_consumer` 列，先聯集消費者之前各 draw 的 PS，再與 CS 取交集。缺少命令識別資訊時，個別命令的交集記為 N/A。
+- 第 81、83、84 項按 dispatch 分段記錄，以免整批平均掩蓋第二次存取的差異。
 
 分析第 57、58、60 項時，可從 simulator 匯出 `issue.csv`，再用下列命令產生跨距矩陣、活躍幀時間軸及摘要。若只有發射資料，省略 `--completions commands.csv`，摘要會保留最後發射時間，略過完成間距與吞吐量。
 
@@ -433,3 +546,7 @@ run_id,frame_n,frame_next,stage_n,stage_next,issue_n_cycles,issue_next_cycles,ov
 | 相鄰幀有重疊，長批次仍有週期性空檔 | P4 第 57、58、60，對照 K=0 區段、event 等待與提交邊界 |
 | 記憶體讀取量下降，載入等待卻增加 | P4 第 61、68，區分相依等待、在途 miss 合併與真正的 cache hit |
 | 通過像素數相同，PS 或混色成本不同 | P4 第 69、70，查深度剔除粒度與同像素讀改寫等待 |
+| 一幀變重，後面多幀一起延遲 | P5 第 73、74，分開看幀序等待和實際資料相依 |
+| VS、PS 需要的資料已分別就緒，卻同時才開始工作 | P5 第 75、76，查 barrier 位置與消費 stage |
+| 提早載入後仍在等資料 | P5 第 79、81、84，查 spill、逐出和每次填入範圍 |
+| 只改一小塊畫面，色彩影像流量仍很高 | P5 第 86，核對 renderArea、scissor 與實際載入和存回的 tile |

@@ -1,0 +1,125 @@
+#version 450
+#ifdef SUBGROUPS
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+#ifdef TRANSPOSE
+layout(local_size_x=8,local_size_y=8) in;
+layout(constant_id=0) const uint tile=8u;
+#ifdef SHARED
+layout(constant_id=1) const uint pitch=8u;
+shared uint block[tile][pitch];
+#endif
+#elif defined(REUSE)
+layout(local_size_x=1) in;
+#else
+layout(local_size_x=64) in;
+#endif
+
+layout(push_constant) uniform Params {uint a,b;} pc;
+layout(std430,binding=0) buffer Output {uint dst[];};
+#if !defined(ATOMIC) && !defined(PRODUCE)
+layout(std430,binding=1) readonly buffer Input {uint src[];};
+#endif
+#if defined(HALVE) || defined(STRIDE) || defined(SUBGROUPS)
+shared uint sums[64];
+#endif
+
+uint advance(uint x){return (x^(x>>13))*1664525u+1013904223u;}
+
+#ifdef AHEAD
+// Compile-time indices allow each pending value to stay in a register.
+#define APPLY1(F) F(0)
+#define APPLY2(F) APPLY1(F) F(1)
+#define APPLY4(F) APPLY2(F) F(2) F(3)
+#define APPLY8(F) APPLY4(F) F(4) F(5) F(6) F(7)
+#define APPLY16(F) APPLY8(F) F(8) F(9) F(10) F(11) F(12) F(13) F(14) F(15)
+#define APPLY32(F) APPLY16(F) F(16) F(17) F(18) F(19) F(20) F(21) F(22) F(23) F(24) F(25) F(26) F(27) F(28) F(29) F(30) F(31)
+#define EXPAND(n,F) APPLY##n(F)
+#define APPLY(n,F) EXPAND(n,F)
+#define LOAD(k) pending[k]=src[(base+k)*16384u+id];
+#define USE(k) x=33u*x+pending[k];
+#define REPLACE(k) USE(k) LOAD(k)
+#endif
+
+void main(){
+  uint id=gl_GlobalInvocationID.x,group=gl_WorkGroupID.x;
+  uint lane=gl_LocalInvocationIndex;
+#if defined(EXIT_MASK)
+  uint x=id,steps=src[lane];
+  for(uint i=0u;i<steps;i++) x=advance(x);
+  dst[id]=x;
+#elif defined(HALVE) || defined(STRIDE) || defined(SUBGROUPS)
+  uint x=0u;
+  for(uint j=lane;j<pc.a;j+=64u) x+=src[group*pc.a+j];
+#ifdef SUBGROUPS
+  uint partial=subgroupAdd(x);
+  if(subgroupElect()) sums[gl_SubgroupID]=partial;
+  barrier();
+  if(lane==0u){
+    uint result=0u;
+    for(uint j=0u;j<gl_NumSubgroups;j++) result+=sums[j];
+    dst[group]=result;
+  }
+#else
+  sums[lane]=x;
+  barrier();
+#ifdef HALVE
+  for(uint stride=32u;stride>0u;stride>>=1u){
+    if(lane<stride) sums[lane]+=sums[lane+stride];
+#else
+  for(uint stride=1u;stride<64u;stride<<=1u){
+    uint index=2u*stride*lane;
+    if(index<64u) sums[index]+=sums[index+stride];
+#endif
+    barrier();
+  }
+  if(lane==0u) dst[group]=sums[0];
+#endif
+#elif defined(AHEAD)
+  uint x=id,base=0u,pending[AHEAD];
+  APPLY(AHEAD,LOAD)
+  for(base=AHEAD;base<64u;base+=AHEAD){
+    APPLY(AHEAD,REPLACE)
+  }
+  APPLY(AHEAD,USE)
+  dst[id]=x;
+#elif defined(TRANSPOSE)
+  uvec2 origin=gl_WorkGroupID.xy*tile;
+  for(uint y=gl_LocalInvocationID.y;y<tile;y+=8u)
+    for(uint x=gl_LocalInvocationID.x;x<tile;x+=8u){
+      uint value=src[(origin.y+y)*1024u+origin.x+x];
+#ifdef SHARED
+      block[y][x]=value;
+#else
+      dst[(origin.x+x)*1024u+origin.y+y]=value;
+#endif
+    }
+#ifdef SHARED
+  barrier();
+  for(uint y=gl_LocalInvocationID.y;y<tile;y+=8u)
+    for(uint x=gl_LocalInvocationID.x;x<tile;x+=8u)
+      dst[(origin.x+y)*1024u+origin.y+x]=block[x][y];
+#endif
+#elif defined(REUSE)
+  // Each ring has a multiple of 8 nodes. Keep even the 4 MiB case
+  // well below software Vulkan implementations' loop iteration limits.
+  uint next=pc.b,sum=0u;
+#define HOP next=src[next]; sum=33u*sum+next;
+  for(uint j=0u;j<pc.a;j+=8u){
+    HOP HOP HOP HOP HOP HOP HOP HOP
+  }
+  dst[0]=sum;
+#elif defined(ATOMIC)
+  uint q=4096u/pc.a,index=(id%q)*pc.a+id/q;
+  for(uint j=0u;j<32u;j++) atomicAdd(dst[index],1u);
+#elif defined(PRODUCE)
+  dst[id]=(id^(id>>9))*1664525u+1013904223u;
+#elif defined(CONSUME)
+  dst[id]=advance(src[id]);
+#elif defined(SECTOR)
+  // Odd multiplier gives a permutation for power-of-two block counts.
+  uint index=(group*2654435761u+17u)&(pc.a-1u);
+  if(lane==0u) dst[group]=src[32u*index+pc.b];
+#endif
+}

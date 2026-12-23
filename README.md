@@ -1,6 +1,6 @@
 # vk-microbench
 
-Offscreen Vulkan micro-benchmarks. Most workloads use Vulkan 1.0. Selected P1, P3 and P4 cases require newer device features. The default sweep measures three rates:
+Offscreen Vulkan micro-benchmarks. Most workloads use Vulkan 1.0. Selected P1, P3, P4 and P5 cases require newer device features. The default sweep measures three rates:
 
 - **triangle rate** (Mtri/s): tiny triangles on a grid, trivial shaders,
   no depth/blend. Sweep: topology `list` (3 verts/tri) vs `strip`
@@ -46,7 +46,7 @@ Debian/Ubuntu: `sudo apt install libvulkan-dev glslang-tools mesa-vulkan-drivers
 
 ## Fixed workloads for simulator captures
 
-The P0–P4 catalogs contain **570 fixed cases across 72 topics**. For
+The P0–P5 catalogs contain **676 fixed cases across 88 topics**. For
 multi-frame captures, start with [P4 topic 57](#p4-simulator-workloads)
 and compare each 32-frame batch against its serialized control.
 
@@ -394,6 +394,88 @@ Topic 62 also checks local size limits. The texel variants of 65 require
 RGBA32_UINT buffer views. Topic 69 requires D32 uploads. Topic 72 checks
 compression, sampling and filter support per case. Unsupported cases exit
 with code 77. Add `--require-all` to fail the run on any skip.
+
+## P5 simulator workloads
+
+The [P5 plan](plan.md#p5-跨幀延遲與資料重用) adds **106 fixed cases**.
+Start with the 30 cases from topics 73, 74, 77 and 84. Use a fresh output
+directory for each run. The Python runner prints the commands unless you
+pass `--run`.
+
+```sh
+./build/vk-microbench --list-p5
+./build/vk-microbench --test p5 --op 74-ps-image-history --json feedback.json
+python3 tools/p5.py --id 73 --id 74 --id 77 --id 84 --run --out p5-first
+python3 tools/p5.py --id 75 --id 76 --run --out p5-traces
+python3 tools/p5.py --run --verify --require-all --out p5-checks
+```
+
+| ID | Cases | Controlled workload |
+|---|---:|---|
+| 73 | 8 | Run 32 uniform frames or spike VS, PS or CS at frame 8. Keep 1,152 iterations per stage across the batch. Compare free and serialized schedules. |
+| 74 | 8 | Draw into an image, read it in CS, and consume that history in the next VS or PS for 16 frames. Independently replace either input with a prefilled equivalent. |
+| 75 | 6 | Only draw 2, 5 or 8 reads the preceding CS output in PS. Move the barrier from before draw 1 to just before the consumer. |
+| 76 | 8 | Two dispatches supply VS and PS for one draw. Vary producer order, work split and the first barrier's position. |
+| 77 | 4 | Distribute 4,096 integer updates per group uniformly or assign long loops to a contiguous, even or shuffled half of the lanes. |
+| 78 | 6 | Sum 64 or 256 words per group using two shared reduction trees or subgroup subtotals. |
+| 79 | 6 | Vary lookahead from 1 to 32 loads while consuming the same 64 values per invocation in order. Inspect the final ISA and spills. |
+| 80 | 9 | Transpose a 1024² uint matrix with 8/16/32-wide tiles directly, via shared memory or with one padding column. |
+| 81 | 9 | Traverse two disjoint shuffled rings in AAB, ABA or BAA order. Each ring occupies 64 KiB, 512 KiB or 4 MiB. |
+| 82 | 4 | Give each invocation its own atomic counter. Vary spacing within the group while covering all 4,096 counters. |
+| 83 | 6 | A second CS reads a newly written buffer or an equivalent prefilled copy with the same barrier on the producer output. |
+| 84 | 10 | Probe 256 or 4,096 blocks twice. After reading byte offset 0, read at offset 0/4/16/32/64 in the same 128-byte block. |
+| 85 | 4 | Draw 256 squares using 16 or 64 bytes of attributes per instance or repeated per vertex. |
+| 86 | 6 | Rewrite a 128² rectangle at three offsets. Compare a full render area with one matching the scissor. |
+| 87 | 6 | Apply a 4× MSAA mask of 1, 5 or 15 in the pipeline or in PS. Check all four samples individually. |
+| 88 | 6 | Fetch 65,536 texels from a 16-layer array or an atlas, selecting layers by block, row or column. |
+
+Capture externally without `--verify`. Use the zero-based `workload_submit`
+and `workload_submits` to exclude initialization and readback. All cases
+use fixed work without calibration or timestamp queries. For functional
+checks, `--verify` compares against CPU results after the batch. Topic 74
+always prepares both copies and checks every frame. Topic 87 adds a
+verification pass using a multisample sampler without resolving the image.
+The subgroup variants of 78 need Vulkan 1.1 compute subgroup arithmetic.
+Topic 87 needs sampled 4× RGBA8 color attachments. Unsupported cases return
+77 and are reported as skips. Use `--require-all` to fail on any skip.
+
+### Analyze P5 simulator traces
+
+Topics 73–76 add command roles and inputs to `command_map`. An input's
+`producer` is its zero-based index in the entire map, or null for setup
+data. For topics 81, 83 and 84 use the `phase` on each dispatch to isolate
+the second access. The manifest describes the workload. Export issue
+intervals and completion events from the simulator.
+
+For topic 73, combine the uniform and spike runs for the **same schedule**
+in the [issue and completion CSVs](#analyze-simulator-issue-intervals).
+Here the uniform run has `run_id` equal to `uniform`. Include completion
+records for both commands of each frame.
+
+```sh
+python3 tools/overlap_cycles.py issues73.csv --deltas 1,2,4 --reference uniform \
+  --completions commands73.csv --summary spike.json > overlap73.csv
+```
+
+The `in_order` list retains frame order. Each frame becomes deliverable
+at the maximum completion time through that frame. `in_order_wait_cycles`
+measures the delay due to earlier frames. With `--reference`, the tool
+aligns both runs at frame 7 and reports signed `delay_vs_reference_cycles`,
+`last_delayed_frame` and `still_behind` at the end of the batch.
+
+For topics 75 and 76, add `command_buffer_id` and `command_index` to each
+issue row. Match these and the submit and frame IDs to the manifest.
+
+```sh
+python3 tools/command_cycles.py p5-traces/75-draw5-late.json issues75.csv > pairs75.csv
+python3 tools/command_cycles.py p5-traces/76-vs-first-skew-early.json issues76.csv > pairs76.csv
+```
+
+Each row compares one CS with one draw stage. `reads_dispatch` marks a
+direct dependency. In topic 75 the extra `before_consumer` row intersects
+CS with the union of all preceding PS intervals. Missing identifiers or
+unobserved stages yield N/A. Zero overlap requires observed activity on
+both sides.
 
 ## Cross-frame overlap
 
