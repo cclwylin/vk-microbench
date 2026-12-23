@@ -66,3 +66,14 @@ for n in 1 4 8; do
   done
 done
 generate p3_spv.h "$@"
+
+generate p4_schedule_spv.h "kStripPS p4_strip.frag -Os" "kStripCS p4_strip.comp -Os"
+generate p4_compute_spv.h "kP4Gap p4_compute.comp -DGAP -Os" \
+  "kP4Tail p4_compute.comp -DTAIL -Os" "kP4Compact p4_compute.comp -DCOMPACT -Os" \
+  "kP4Ballot p4_compute.comp -DCOMPACT -DBALLOT --target-env vulkan1.1 -Os" \
+  "kP4Atomic p4_compute.comp -DATOMIC -Os" "kP4Old p4_compute.comp -DATOMIC -DUSE_OLD -Os" \
+  "kP4Ubo p4_compute.comp -DUBO -Os" "kP4Ssbo p4_compute.comp -DSSBO -Os" \
+  "kP4Texel p4_compute.comp -DTEXEL -Os" "kP4Store p4_compute.comp -DSTORE -Os" \
+  "kP4Stencil p4_compute.comp -DSTENCIL -Os" "kP4Merge p4_compute.comp -DMERGE -Os"
+generate p4_graphics_spv.h "kP4Gather p4_graphics.frag -DGATHER -Os" \
+  "kP4Fetch p4_graphics.frag -Os" "kP4Blocks p4_graphics.frag -DBLOCKS -Os"

@@ -40,6 +40,7 @@ static void usage(){
 "vk-microbench - offscreen rates and fixed simulator workloads\n"
 "Usage: vk-microbench [options]\n"
 "  --test triangle|pixel|texel|all|overlap   (default all: three rate tests)\n"
+"  --test p4 --op NAME   see --list-p4, --verify for output checks\n"
 "  --test p3 --op NAME   see --list-p3, --offsets FILE for topics 50/51\n"
 "  --test p2 --op NAME   use --list-p2 for all presets, --verify for output checks\n"
 "  --test p1 --op NAME   use --list-p1 for all presets, --wave-size 4/8/16/32/64\n"
@@ -192,7 +193,7 @@ static std::vector<Result> results;
 
 // Render target bundle: color (+resolve if MSAA) (+depth), renderpass, framebuffer.
 struct AttachmentOps{
-  bool load=false,discard=false,transient=false;
+  bool load=false,discard=false,transient=false,loadDepth=false;
 };
 struct Target{
   uint32_t w,h; VkFormat fmt; VkSampleCountFlagBits samples;
@@ -212,8 +213,11 @@ struct Target{
       color[i]=makeImage(w,h,fmt,colorUsage,samples);
       if(msaa>1) resolve[i]=makeImage(w,h,fmt,usage);
     }
-    if(depth) depthImg=makeImage(w,h,VK_FORMAT_D32_SFLOAT,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                                 samples,VK_IMAGE_ASPECT_DEPTH_BIT);
+    if(depth){
+      VkImageUsageFlags depthUsage=VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+      if(ops.loadDepth) depthUsage|=VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      depthImg=makeImage(w,h,VK_FORMAT_D32_SFLOAT,depthUsage,samples,VK_IMAGE_ASPECT_DEPTH_BIT);
+    }
     rp=pass(clear,ops);
     std::vector<VkImageView> views;
     for(uint32_t i=0;i<count;i++) views.push_back(color[i].view);
@@ -253,9 +257,10 @@ struct Target{
     if(depth){
       VkFormat df=VK_FORMAT_D32_SFLOAT;
       VkAttachmentDescription da{}; da.format=df; da.samples=samples;
-      da.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR; da.storeOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      da.loadOp=ops.loadDepth?VK_ATTACHMENT_LOAD_OP_LOAD:VK_ATTACHMENT_LOAD_OP_CLEAR;
+      da.storeOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
       da.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE; da.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
-      da.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
+      da.initialLayout=ops.loadDepth?VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:VK_IMAGE_LAYOUT_UNDEFINED;
       da.finalLayout=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
       atts.push_back(da); depthRef.attachment=(uint32_t)atts.size()-1;
     }
@@ -292,7 +297,7 @@ struct PipeCfg{
   VkShaderModule vs, fs;
   VkPrimitiveTopology topo=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
   bool vertexInput=false;         // vec2 attribute at location 0
-  bool blend=false, depthTest=false, cull=false, restart=false;
+  bool blend=false, depthTest=false, depthReadOnly=false, cull=false, restart=false;
   uint32_t colors=1,subpass=0;
   float sampleShading=0;
   bool stencil=false;
@@ -332,8 +337,8 @@ static Pipeline makePipeline(VkRenderPass rp,const PipeCfg&cfg){
   ms.rasterizationSamples=cfg.samples;
   ms.sampleShadingEnable=cfg.sampleShading>0; ms.minSampleShading=cfg.sampleShading;
   VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-  ds.depthTestEnable=cfg.depthTest; ds.depthWriteEnable=cfg.depthTest;
-  ds.depthCompareOp=VK_COMPARE_OP_LESS_OR_EQUAL;
+  ds.depthTestEnable=cfg.depthTest; ds.depthWriteEnable=cfg.depthTest && !cfg.depthReadOnly;
+  ds.depthCompareOp=cfg.depthReadOnly?VK_COMPARE_OP_LESS:VK_COMPARE_OP_LESS_OR_EQUAL;
   if(cfg.stencil){
     ds.stencilTestEnable=VK_TRUE;
     ds.front.compareOp=VK_COMPARE_OP_EQUAL; ds.front.compareMask=0xff; ds.front.reference=1;
@@ -629,6 +634,10 @@ static bool benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texS
 #include "p3_compute.h"
 #include "p3_schedule.h"
 #include "p3_graphics.h"
+#include "p4.h"
+#include "p4_schedule.h"
+#include "p4_compute.h"
+#include "p4_graphics.h"
 
 int main(int argc,char**argv){
   bool listDevices=false,waveSet=false;
@@ -663,6 +672,10 @@ int main(int argc,char**argv){
     else if(argVal(argc,argv,i,"--cs-order",v)) O.csOrder=v;
     else if(argVal(argc,argv,i,"--overlap-mode",v)) O.overlapMode=v;
     else if(argVal(argc,argv,i,"--fixed-passes",v)) O.fixedPasses=overlap::number("--fixed-passes",v,1,1000000);
+    else if(!strcmp(argv[i],"--list-p4")){
+      for(auto& c:p4::cases()) printf("%s\n",c.name.c_str());
+      return 0;
+    }
     else if(!strcmp(argv[i],"--list-p3")){
       for(auto& c:p3::cases()) printf("%s\n",c.name.c_str());
       return 0;
@@ -694,12 +707,15 @@ int main(int argc,char**argv){
   bool doP1=O.test=="p1";
   bool doP2=O.test=="p2";
   bool doP3=O.test=="p3";
-  if((doP1 || doP2 || doP3) && !presetOverride.empty()){
-    fprintf(stderr,"P1/P2/P3 use fixed presets, remove %s\n",presetOverride.c_str()); return 1;
+  bool doP4=O.test=="p4";
+  bool preset=doP1 || doP2 || doP3 || doP4;
+  if(preset && !presetOverride.empty()){
+    fprintf(stderr,"P1/P2/P3/P4 use fixed presets, remove %s\n",presetOverride.c_str()); return 1;
   }
   if(doP1 && !p1::select()) return 1;
   if(doP2 && !p2::select()) return 1;
   if(doP3 && !p3::select()) return 1;
+  if(doP4 && !p4::select()) return 1;
   if(!p3::offsetsFile.empty() && p3::test.id!=50 && p3::test.id!=51){
     fprintf(stderr,"--offsets requires P3 topic 50 or 51\n"); return 1;
   }
@@ -707,7 +723,7 @@ int main(int argc,char**argv){
     fprintf(stderr,"--wave-size requires P1 topic 14 or 19\n"); return 1;
   }
   if(p1::wave&(p1::wave-1)){fprintf(stderr,"--wave-size must be a power of two\n");return 1;}
-  bool doBaseline=baseline::isTest() || doP1 || doP2 || doP3;
+  bool doBaseline=baseline::isTest() || preset;
   bool rate=O.test=="all" || O.test=="triangle" || O.test=="pixel" || O.test=="texel";
   if(!rate && !doOverlap && !doBaseline){ fprintf(stderr,"unknown --test\n"); return 1; }
   if(O.fixedPasses && (!rate || !O.layers || O.fixedPasses>UINT32_MAX/O.layers)){
@@ -716,7 +732,7 @@ int main(int argc,char**argv){
   if(!doBaseline && !baseline::opt.options.empty()){
     fprintf(stderr,"this option requires a baseline test\n"); return 1;
   }
-  if(doBaseline && !doP1 && !doP2 && !doP3 && !baseline::validate()) return 1;
+  if(doBaseline && !preset && !baseline::validate()) return 1;
   bool sampleClock=doOverlap && O.overlapMode=="clock";
   if(doOverlap && !sampleClock && O.overlapMode!="trace" && O.overlapMode!="serial"){
     fprintf(stderr,"--overlap-mode expects trace, serial or clock\n"); return 1;
@@ -726,6 +742,7 @@ int main(int argc,char**argv){
   }
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.pApplicationName="vk-microbench"; app.apiVersion=doP3?p3::api():p1::half()?VK_API_VERSION_1_2:VK_API_VERSION_1_0;
+  if(doP4) app.apiVersion=p4::api();
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   ici.pApplicationInfo=&app;
   const char* featuresExt=VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
@@ -771,6 +788,7 @@ int main(int argc,char**argv){
   C.qfam=UINT32_MAX;
   VkQueueFlags required=(baseline::compute() || (doP1 && p1::selected.id<=20))?VK_QUEUE_COMPUTE_BIT:VK_QUEUE_GRAPHICS_BIT;
   if(doP3) required=p3::queues();
+  if(doP4) required=p4::queues();
   if(doOverlap || (doP2 && p2::test.id<=36 && p2::test.id!=35 &&
                    p2::test.queue!=p2::Queue::compute)) required|=VK_QUEUE_COMPUTE_BIT;
   for(uint32_t i=0;i<nq;i++) if((qfs[i].queueFlags&required)==required){ C.qfam=i; break; }
@@ -817,9 +835,9 @@ int main(int argc,char**argv){
     fp16.shaderInt8=VK_FALSE;
     dci.pNext=&fp16;
   }
-  if(doP3){
-    if(const char* reason=p3::configure(dci,feats)){
-      fprintf(stderr,"SKIP: %s needs device support (%s)\n",p3::test.name.c_str(),reason);
+  if(doP3 || doP4){
+    if(const char* reason=doP4?p4::configure(feats):p3::configure(dci,feats)){
+      fprintf(stderr,"SKIP: %s needs device support (%s)\n",baseline::opt.op.c_str(),reason);
       vkDestroyInstance(C.inst,nullptr);
       return 77;
     }
@@ -835,6 +853,7 @@ int main(int argc,char**argv){
     else if(doP1) ok=p1::run();
     else if(doP2) ok=p2::run();
     else if(doP3) ok=p3::run();
+    else if(doP4) ok=p4::run();
     else ok=baseline::run();
     vkDestroyCommandPool(C.dev,C.pool,nullptr);
     vkDestroyDevice(C.dev,nullptr);

@@ -1,0 +1,115 @@
+#version 450
+#ifdef BALLOT
+#extension GL_KHR_shader_subgroup_ballot : require
+#endif
+
+#if defined(TAIL) || defined(STENCIL)
+layout(local_size_x_id=0,local_size_y_id=1) in;
+#else
+layout(local_size_x=64) in;
+#endif
+
+layout(push_constant) uniform Params { uint a,b; } pc;
+layout(std430,binding=0) buffer Output {uint dst[];};
+
+#ifdef GAP
+layout(std430,binding=1) readonly volatile buffer Input {uint src[];};
+#elif defined(COMPACT) || defined(MERGE)
+layout(std430,binding=1) readonly buffer Input {uint src[];};
+#elif defined(UBO)
+layout(std140,binding=1) uniform Table {uvec4 src[1024];};
+#elif defined(SSBO)
+layout(std430,binding=1) readonly buffer Table {uvec4 src[1024];};
+#elif defined(TEXEL)
+layout(binding=1) uniform usamplerBuffer tableData;
+#elif defined(STENCIL)
+layout(binding=1) uniform usampler2D pixels;
+uint readPixel(ivec2 p){
+  return texelFetch(pixels,clamp(p,ivec2(0),ivec2(1023)),0).x;
+}
+#endif
+
+uint advance(uint v){return (v^(v>>13))*1664525u+1013904223u;}
+
+void main(){
+  uint id=gl_GlobalInvocationID.x;
+  uint group=gl_WorkGroupID.x;
+  uint lane=gl_LocalInvocationIndex;
+#if defined(GAP)
+  // One active word per 64-byte line at a time. The odd stride permutes
+  // all lines in the selected power-of-two footprint.
+  uint line=(id*2654435761u)&(pc.a*16u-1u);
+  uint x=id;
+  for(uint i=pc.b;i<64u;i++) x=advance(x);
+  uint v=src[line*16u];
+  for(uint i=0u;i<pc.b;i++) x=advance(x);
+  dst[id]=x^v;
+#elif defined(TAIL)
+  uint x=id;
+  for(uint i=0u;i<64u;i++) x=advance(x);
+  dst[id]=x;
+#elif defined(COMPACT)
+  uint x=src[id];
+  bool keep=pc.a==0u?(x&7u)==0u:pc.a==1u?(x&63u)<32u:pc.a==2u?(x&1u)==0u:true;
+#ifdef BALLOT
+  // All lanes take part, including lanes rejected by the filter.
+  uvec4 votes=subgroupBallot(keep);
+  uint n=subgroupBallotBitCount(votes);
+  uint base=0u;
+  if(subgroupElect() && n!=0u) base=atomicAdd(dst[0],n);
+  base=subgroupBroadcastFirst(base);
+  uint offset=subgroupBallotExclusiveBitCount(votes);
+  if(keep) dst[1u+base+offset]=x;
+#else
+  if(keep){
+    uint offset=atomicAdd(dst[0],1u);
+    dst[1u+offset]=x;
+  }
+#endif
+#elif defined(ATOMIC)
+  uint counter=pc.a==0u?id:pc.a==1u?group:0u;
+  uint checksum=0u;
+  for(uint i=0u;i<32u;i++){
+#ifdef USE_OLD
+    checksum+=atomicAdd(dst[counter],1u);
+#else
+    atomicAdd(dst[counter],1u);
+#endif
+  }
+  dst[4096u+id]=checksum^id;
+#elif defined(UBO) || defined(SSBO) || defined(TEXEL)
+  uvec4 acc=uvec4(0u);
+  for(uint i=0u;i<16u;i++){
+    uint k=pc.b==0u?group*16u+i:i*64u+lane;
+    if(pc.b==2u) k=(k*313u+19u)&1023u;
+#ifdef TEXEL
+    uvec4 t=texelFetch(tableData,int(k));
+#else
+    uvec4 t=src[k];
+#endif
+    acc=acc*33u+t;
+  }
+  dst[id]=acc.x+3u*acc.y+5u*acc.z+7u*acc.w;
+#elif defined(STORE)
+  // Each block is a bijection from logical lanes to line/word pairs.
+  uint span=256u/pc.a, rank=id%span;
+  uint line=(rank%16u)/pc.a;
+  uint word=(rank/16u)*pc.a+rank%pc.a;
+  dst[id-rank+line*16u+word]=id+1u;
+#elif defined(STENCIL)
+  uvec2 shape=uvec2(pc.a,64u/pc.a);
+  uvec2 grid=uvec2(1024)/shape;
+  uvec2 tile=uvec2(group%grid.x,group/grid.x);
+  if(pc.b==1u) tile=uvec2(group/grid.y,group%grid.y);
+  if(pc.b==2u){
+    uint block=group/64u, cols=grid.x/8u;
+    tile=uvec2(block%cols,block/cols)*8u+uvec2(group%8u,(group/8u)%8u);
+  }
+  ivec2 p=ivec2(tile*shape+gl_LocalInvocationID.xy);
+  dst[p.y*1024+p.x]=readPixel(p)*5u+readPixel(p+ivec2(-1,0))
+                   +readPixel(p+ivec2(1,0))*3u+readPixel(p+ivec2(0,-1))*7u
+                   +readPixel(p+ivec2(0,1))*11u;
+#elif defined(MERGE)
+  if(lane==0u) dst[group]=src[(group/pc.a)*16u+group%pc.a];
+#endif
+}

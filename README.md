@@ -1,6 +1,6 @@
 # vk-microbench
 
-Offscreen Vulkan micro-benchmarks. Most workloads use Vulkan 1.0. Selected P1 and P3 cases require newer device features. The default sweep measures three rates:
+Offscreen Vulkan micro-benchmarks. Most workloads use Vulkan 1.0. Selected P1, P3 and P4 cases require newer device features. The default sweep measures three rates:
 
 - **triangle rate** (Mtri/s): tiny triangles on a grid, trivial shaders,
   no depth/blend. Sweep: topology `list` (3 verts/tri) vs `strip`
@@ -45,6 +45,10 @@ Debian/Ubuntu: `sudo apt install libvulkan-dev glslang-tools mesa-vulkan-drivers
 ```
 
 ## Fixed workloads for simulator captures
+
+The P0–P4 catalogs contain **570 fixed cases across 72 topics**. For
+multi-frame captures, start with [P4 topic 57](#p4-simulator-workloads)
+and compare each 32-frame batch against its serialized control.
 
 The [P0 plan](plan.md) has 10 topics. The runner prints **95 commands**
 by default. Add `--run` to execute each in a separate process and save a
@@ -132,6 +136,33 @@ different cores count once per cycle. Same-core overlap uses the union of
 per-core intersections. Missing stage activity yields N/A for the ratio.
 `--serial` rejects reversed or overlapping frame order.
 
+For longer runs, select multiple frame distances. The following command
+produces 801 rows for 32 frames, with `frame_delta` and `frame_to` appended
+to the original columns. The timeline counts distinct frames issuing in each
+interval across all stages and cores. The JSON summary reports the peak and
+the fraction of cycles with 0, 1, 2 or 3+ active frames. Supply both
+`batch_begin_cycle` and `batch_cycles` on the issue trace to include idle
+cycles at the edges. Otherwise the window runs from first issue to last
+issue end.
+
+```sh
+python3 tools/overlap_cycles.py issue.csv --deltas 1,2,4 \
+  --timeline active.csv --summary summary.json --completions commands.csv > overlap.csv
+```
+
+For issue data alone, omit `--completions`. To measure frame completion,
+export one row per workload command from the simulator using this header.
+
+```csv
+run_id,frame_id,submit_id,command_buffer_id,command_index,completion_cycle
+```
+
+Match all commands to the workload's `command_map`. Use exclusive completion
+boundaries in the same cycle domain as the issue trace. The last command
+to finish determines each frame's completion. For 32 frames the summary
+retains the completion order and reports the 23 gaps from the fifth through
+the 28th completion, their mean and their median.
+
 ### Tests
 
 ```sh
@@ -193,8 +224,7 @@ Without readback it is null. Both modes leave `results` empty.
 ## P2 simulator workloads
 
 The [P2 plan](plan.md#p2-執行入口) adds **82 cases** covering topics 30–40.
-P0 through P3 together list 463 fixed cases. The default rate sweep is
-unchanged. Use a fresh output directory for each run.
+The default rate sweep is unchanged. Use a fresh output directory for each run.
 
 ```sh
 ./build/vk-microbench --list-p2
@@ -309,6 +339,61 @@ printf '65536 69632 73728 77824\n' > same.txt
 # With a directory containing the simulator-specific offset files
 python3 tools/p3.py --id 50 --id 51 --offsets-dir maps --run --out mapped
 ```
+
+## P4 simulator workloads
+
+The [P4 plan](plan.md#p4-穩態吞吐跨幀相依與硬體利用率) adds **107 cases**.
+List cases without a device, capture one batch, or start with the 32 cases
+from topics 57, 58, 61 and 68. Use a fresh output directory each time.
+
+```sh
+./build/vk-microbench --list-p4
+./build/vk-microbench --test p4 --op 57-ps-free --json ps-heavy.json
+python3 tools/p4.py --id 57 --id 58 --id 61 --id 68 --run --out p4-first
+python3 tools/p4.py --run --verify --out p4-checks
+```
+
+| ID | Cases | Controlled workload |
+|---|---:|---|
+| 57 | 8 | Run 32 independent frames with balanced or VS/PS/CS-heavy work, with or without serialization between frames. |
+| 58 | 12 | CS writes a buffer read by VS or PS 1/2/4 frames later. Compare a barrier before consumption with a producer event and consumer wait. |
+| 59 | 6 | Render 16 strips and read each in CS. Batch 1/4/16 draws before dispatching, with precise or ALL_COMMANDS barriers. |
+| 60 | 5 | Pack the same 16 frames into 1/4/16 primary command buffers and vary the number of submissions. |
+| 61 | 8 | Place 0/4/16/64 of 64 independent updates between an SSBO load and its use over 64 KiB or 8 MiB. Inspect the final ISA for scheduling changes. |
+| 62 | 6 | Set workgroup size to within one lane of one or two subgroup widths. |
+| 63 | 8 | Compact four selection masks using one atomic per kept value or one per nonempty subgroup with ballot. |
+| 64 | 6 | Use or discard the old value of 131072 atomic adds to per-lane, per-group or global counters. |
+| 65 | 9 | Read a 16 KiB table through UBO, SSBO or texel buffer with uniform, linear or permuted indices. |
+| 66 | 4 | Write 4 MiB exactly once, mapping each 16 logical lanes to 1/4/8/16 words per 64-byte line. |
+| 67 | 9 | Apply a five-point stencil with three workgroup shapes and three tile orders. |
+| 68 | 4 | Share a nominal 64-byte line across 1/2/4/8 groups. Each of 1024 groups reads one distinct word. |
+| 69 | 4 | Pass half the pixels using a preloaded depth plane with half-screen or 16/4/1-pixel checkerboard tiles. |
+| 70 | 6 | Vary bursts of 1/4/16 layers per strip at fixed per-pixel order, with alpha blending on or off. |
+| 71 | 4 | Compare textureGather with four matching texelFetch calls at adjacent or scattered positions. |
+| 72 | 8 | Sample RGBA8, BC1 RGB, ETC2 RGB or ASTC 4×4 with nearest and linear filtering. |
+
+P4 uses no timestamps or calibration. Capture externally without `--verify`.
+Count `workload_submits` starting at zero-based `workload_submit` to exclude
+setup and readback. For topics 57–60, `command_map` identifies logical frames
+even when several share a submission. Submit IDs include uploads, primary
+command buffer IDs start at zero within the workload, and command indices
+count draws and dispatches from zero within each buffer. Topic 59 also
+identifies the strip. Use [issue analysis](#analyze-simulator-issue-intervals)
+for multi-frame traces.
+
+Use `--verify` for CPU reference checks after execution. Topic 63 compares
+sorted values and topic 64 checks sums per counter to allow atomic reordering.
+Topic 70 allows two UNORM steps of RGB blending error and reports a checksum
+for comparing bursts on the same device. Topic 72 uses opaque solid 4×4
+blocks, including ASTC void-extent blocks. The reference decodes each format
+before filtering and allows one UNORM step for linear interpolation. These
+patterns cover a subset of the available encodings.
+
+Topic 62 and the ballot variants of 63 need Vulkan 1.1 compute subgroups.
+Topic 62 also checks local size limits. The texel variants of 65 require
+RGBA32_UINT buffer views. Topic 69 requires D32 uploads. Topic 72 checks
+compression, sampling and filter support per case. Unsupported cases exit
+with code 77. Add `--require-all` to fail the run on any skip.
 
 ## Cross-frame overlap
 

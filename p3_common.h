@@ -23,7 +23,8 @@ struct Resources{
     buffers.push_back(b);
     return b;
   }
-  Pipeline kernel(VkShaderModule module,VkDescriptorSetLayout layout,bool full=false){
+  Pipeline kernel(VkShaderModule module,VkDescriptorSetLayout layout,bool full=false,
+                  const VkSpecializationInfo* spec=nullptr){
     Pipeline p{};
     VkPushConstantRange range{cs,0,sizeof(p2::Params)};
     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -34,6 +35,7 @@ struct Resources{
     ci.layout=p.layout;
     ci.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     ci.stage.stage=cs; ci.stage.module=module; ci.stage.pName="main";
+    ci.stage.pSpecializationInfo=spec;
     if(full) ci.stage.flags=VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     VK_CHECK(vkCreateComputePipelines(C.dev,VK_NULL_HANDLE,1,&ci,nullptr,&p.pipe));
     vkDestroyShaderModule(C.dev,module,nullptr);
@@ -80,10 +82,11 @@ struct Sets{
     w.descriptorCount=count; w.pBufferInfo=infos.data();
     vkUpdateDescriptorSets(C.dev,1,&w,0,nullptr);
   }
-  void image(VkDescriptorType type,VkImageView view,VkImageLayout imageLayout,VkSampler sampler=VK_NULL_HANDLE){
+  void image(VkDescriptorType type,VkImageView view,VkImageLayout imageLayout,VkSampler sampler=VK_NULL_HANDLE,
+             uint32_t slot=0){
     VkDescriptorImageInfo info{sampler,view,imageLayout};
     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet=sets[0]; w.descriptorCount=1; w.descriptorType=type; w.pImageInfo=&info;
+    w.dstSet=sets[slot]; w.descriptorCount=1; w.descriptorType=type; w.pImageInfo=&info;
     vkUpdateDescriptorSets(C.dev,1,&w,0,nullptr);
   }
   ~Sets(){
