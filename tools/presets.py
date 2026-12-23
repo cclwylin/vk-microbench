@@ -15,6 +15,9 @@ def main(suite, first, last, description):
     parser.add_argument("--out", type=Path, default=Path("captures-" + suite))
     parser.add_argument("--id", type=int, choices=range(first, last+1), action="append",
                         help="repeat to select multiple topics")
+    if suite == "p3":
+        parser.add_argument("--offsets-dir", type=Path,
+                            help="read per-case byte offsets from NAME.txt for topics 50 and 51")
     if suite == "p1":
         parser.add_argument("--wave-size", type=int, choices=(4, 8, 16, 32, 64), default=32,
                             help="logical lane group for divergence and atomic presets")
@@ -36,6 +39,8 @@ def main(suite, first, last, description):
             continue
         path = opts.out / (name + ".json")
         cmd = [opts.bin, "--test", suite, "--op", name, "--json", str(path)]
+        if suite == "p3" and topic in (50, 51) and opts.offsets_dir is not None:
+            cmd += ["--offsets", str(opts.offsets_dir / (name + ".txt"))]
         if topic in (14, 19):
             cmd += ["--wave-size", str(opts.wave_size)]
         if opts.device is not None:

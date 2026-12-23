@@ -1,6 +1,6 @@
 # vk-microbench
 
-Offscreen Vulkan micro-benchmarks (Vulkan 1.0 except the optional P1 FP16 case). The default sweep measures three rates:
+Offscreen Vulkan micro-benchmarks. Most workloads use Vulkan 1.0. Selected P1 and P3 cases require newer device features. The default sweep measures three rates:
 
 - **triangle rate** (Mtri/s): tiny triangles on a grid, trivial shaders,
   no depth/blend. Sweep: topology `list` (3 verts/tri) vs `strip`
@@ -21,7 +21,7 @@ fixed batch of graphics and compute work for simulator traces.
 
 ## Build
 
-Needs Vulkan headers + loader only (SPIR-V is embedded; GLSL sources in
+Needs Vulkan 1.3 or newer headers and a Vulkan loader (SPIR-V is embedded; GLSL sources in
 `shaders/`, regenerate with `./regen_shaders.sh` if you change them).
 
 ```sh
@@ -193,7 +193,7 @@ Without readback it is null. Both modes leave `results` empty.
 ## P2 simulator workloads
 
 The [P2 plan](plan.md#p2-執行入口) adds **82 cases** covering topics 30–40.
-P0, P1 and P2 together list 373 fixed cases. The default rate sweep is
+P0 through P3 together list 463 fixed cases. The default rate sweep is
 unchanged. Use a fresh output directory for each run.
 
 ```sh
@@ -237,6 +237,78 @@ On a single universal queue, four topic 33 cases and two topic 37 cases skip.
 Use `--require-all` to fail the run on any skip. Cross-family output buffers use
 concurrent sharing. Queue availability alone cannot establish physical engine
 concurrency.
+
+## P3 simulator workloads
+
+The [P3 plan](plan.md#p3-找出跨幀重疊的限制與瓶頸) adds **90 cases**.
+Start with the 27 cases from topics 41, 42, 43 and 49. Each process runs a
+fixed workload with no GPU timing, calibration or warmup. Capture Vulkan calls
+externally. Use the manifest's zero-based `workload_submit` and
+`workload_submits` to exclude setup and verification from simulator statistics.
+
+```sh
+./build/vk-microbench --list-p3
+./build/vk-microbench --test p3 --op 41-ps-precise --json dependency.json
+python3 tools/p3.py --id 41 --id 42 --id 43 --id 49 --run --out p3-first
+python3 tools/p3.py --run --verify --require-all --out p3-checks
+```
+
+| ID | Cases | Controlled workload |
+|---|---:|---|
+| 41 | 8 | Four frames with draw then dispatch. Next-frame VS or PS reads matching prefilled data with no barrier or execution-only sync, or the preceding CS output with a precise or ALL_COMMANDS buffer barrier. |
+| 42 | 7 | Graphics streams 4 MiB in the PS. Compute uses ALU or an independent 4 MiB stream. Compare three solo runs and two serial/overlap pairs. |
+| 43 | 4 | Distribute 1048576 updates evenly or place heavy workgroups at the beginning, end or every eighth group ID. Check actual scheduling order. |
+| 44 | 6 | Issue 64 draws or dispatches directly, indirectly from prefilled commands, or indirectly from CS-generated commands with a DRAW_INDIRECT dependency. |
+| 45 | 4 | Unroll a 256-step integer recurrence by 1, 4, 16 or 64. Compare compiled ISA sizes and fetch stalls. |
+| 46 | 6 | Exchange values across a subgroup for 31 rounds with shuffle XOR or shared memory and barriers, using masks 1, 2 and half the subgroup width. |
+| 47 | 9 | Interpolate 1, 4 or 8 vec4 values using flat, noperspective or smooth interpolation. Vary clip w at fixed projected positions. |
+| 48 | 5 | Bind the same data to 16 descriptors. Select one index or use 4/16 indices with grouped or interleaved lanes. |
+| 49 | 8 | One active lane follows 1/2/4/8 disjoint random chains over 64 KiB or 8 MiB, with 32760 dependent loads in total plus the initial heads. |
+| 50 | 8 | Cycle through 4, 8, 16 or 32 lines in one nominal cache set or spread across sets. |
+| 51 | 3 | Read 1024 unique lines using nominal row-local, alternating-row or multi-bank offsets. |
+| 52 | 3 | Alternate reads and writes in bursts of 1/4/16 requests per lane. Read and write 1 MiB each plus a separate checksum output. |
+| 53 | 8 | CS storage image or color attachment to PS sampling. Vary the consumer layout and barrier scope. |
+| 54 | 4 | Two subpasses sharing an input attachment or two passes using texelFetch. Both store the intermediate RGBA8 or RGBA16F image. |
+| 55 | 3 | Fixed 4× MSAA, sample shading off or a minimum fraction of 0.5 or 1.0. |
+| 56 | 4 | Preload S8 with all pass, all reject, half-screen or checkerboard masks. Depth is disabled. |
+
+Omit `--verify` for capture. For correctness checks it adds CPU comparisons
+after the workload, including the indirect argument buffer, chain endpoints,
+every frame in topic 41 and the resolved image in topic 55. Topic 47 allows
+one RGBA8 code point of interpolation error. The other P3 image checks are
+byte-exact. Verify actual issue overlap, cache events and memory traffic in
+the simulator.
+
+Topic 46 requires Vulkan 1.3, full compute subgroups with shuffle support and
+a subgroup size of at least 8 dividing 128. Topic 48 uses Vulkan 1.2
+nonuniform storage buffer indexing and 17 storage buffer descriptors across
+two bindings (one output and a 16-element array). Topic 55 uses 4× MSAA
+and requires sampleRateShading for the two enabled cases. Topic 56 needs
+S8_UINT stencil with transfer destination support. Unsupported device
+features return 77. The runner reports skips and fails on any skip with
+`--require-all`.
+
+### P3 address maps
+
+Topics 50 and 51 record every data offset in `offsets_bytes`. Defaults
+assume 64-byte lines, a 64-set cache and an 8-bank layout with 8 KiB per
+row per bank. The nominal set is `(offset / 64) % 64`, bank is
+`(offset / 8192) % 8` and row is `offset / 65536` using integer division.
+Check the actual mapping and arrival order in the simulator. Buffer-relative
+offsets alone cannot establish physical conflicts.
+
+To override a sequence, provide whitespace-separated decimal byte offsets
+relative to the start of the SSBO. They must be unique multiples of 64 in
+[65536, 67108864). The first 64 KiB are reserved for the head or offset table.
+Supply exactly the case's line count for topic 50 or 1024 offsets for topic 51.
+The batch runner reads one `NAME.txt` per selected address case.
+
+```sh
+printf '65536 69632 73728 77824\n' > same.txt
+./build/vk-microbench --test p3 --op 50-same-4 --offsets same.txt --verify
+# With a directory containing the simulator-specific offset files
+python3 tools/p3.py --id 50 --id 51 --offsets-dir maps --run --out mapped
+```
 
 ## Cross-frame overlap
 

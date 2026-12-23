@@ -40,6 +40,7 @@ static void usage(){
 "vk-microbench - offscreen rates and fixed simulator workloads\n"
 "Usage: vk-microbench [options]\n"
 "  --test triangle|pixel|texel|all|overlap   (default all: three rate tests)\n"
+"  --test p3 --op NAME   see --list-p3, --offsets FILE for topics 50/51\n"
 "  --test p2 --op NAME   use --list-p2 for all presets, --verify for output checks\n"
 "  --test p1 --op NAME   use --list-p1 for all presets, --wave-size 4/8/16/32/64\n"
 "  --test command|stage|fma|memory   (one fixed simulator workload)\n"
@@ -200,9 +201,10 @@ struct Target{
   Image& output(uint32_t index){return resolve[index].img?resolve[index]:color[index];}
   VkRenderPass rp; VkFramebuffer fb;
   Target(uint32_t w_,uint32_t h_,VkFormat f,uint32_t msaa,bool depth,
-         uint32_t colors=1,bool clear=false,bool readback=false,AttachmentOps ops={}):w(w_),h(h_),fmt(f),count(colors){
+         uint32_t colors=1,bool clear=false,bool readback=false,AttachmentOps ops={},
+         VkImageUsageFlags extraUsage=0):w(w_),h(h_),fmt(f),count(colors){
     samples=sampleCount(msaa);
-    VkImageUsageFlags usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VkImageUsageFlags usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|extraUsage;
     if(readback) usage|=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkImageUsageFlags colorUsage=msaa>1?VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT):usage;
     if(ops.transient) colorUsage|=VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
@@ -291,7 +293,9 @@ struct PipeCfg{
   VkPrimitiveTopology topo=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
   bool vertexInput=false;         // vec2 attribute at location 0
   bool blend=false, depthTest=false, cull=false, restart=false;
-  uint32_t colors=1;
+  uint32_t colors=1,subpass=0;
+  float sampleShading=0;
+  bool stencil=false;
   const VkPipelineVertexInputStateCreateInfo* vertexLayout=nullptr;
   VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT;
   VkDescriptorSetLayout dsl=VK_NULL_HANDLE;
@@ -326,9 +330,15 @@ static Pipeline makePipeline(VkRenderPass rp,const PipeCfg&cfg){
   rs.frontFace=VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth=1.0f;
   VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
   ms.rasterizationSamples=cfg.samples;
+  ms.sampleShadingEnable=cfg.sampleShading>0; ms.minSampleShading=cfg.sampleShading;
   VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
   ds.depthTestEnable=cfg.depthTest; ds.depthWriteEnable=cfg.depthTest;
   ds.depthCompareOp=VK_COMPARE_OP_LESS_OR_EQUAL;
+  if(cfg.stencil){
+    ds.stencilTestEnable=VK_TRUE;
+    ds.front.compareOp=VK_COMPARE_OP_EQUAL; ds.front.compareMask=0xff; ds.front.reference=1;
+    ds.back=ds.front;
+  }
   VkPipelineColorBlendAttachmentState ba{};
   ba.blendEnable=cfg.blend;
   ba.srcColorBlendFactor=VK_BLEND_FACTOR_SRC_ALPHA;
@@ -349,7 +359,7 @@ static Pipeline makePipeline(VkRenderPass rp,const PipeCfg&cfg){
   ci.stageCount=2; ci.pStages=stages; ci.pVertexInputState=cfg.vertexLayout?cfg.vertexLayout:&vi;
   ci.pInputAssemblyState=&ia; ci.pViewportState=&vp; ci.pRasterizationState=&rs;
   ci.pMultisampleState=&ms; ci.pDepthStencilState=&ds; ci.pColorBlendState=&cb;
-  ci.pDynamicState=&dy; ci.layout=P.layout; ci.renderPass=rp; ci.subpass=0;
+  ci.pDynamicState=&dy; ci.layout=P.layout; ci.renderPass=rp; ci.subpass=cfg.subpass;
   VK_CHECK(vkCreateGraphicsPipelines(C.dev,VK_NULL_HANDLE,1,&ci,nullptr,&P.pipe));
   return P;
 }
@@ -614,6 +624,11 @@ static bool benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texS
 #include "p2.h"
 #include "p2_tiles.h"
 #include "p2_schedule.h"
+#include "p3.h"
+#include "p3_common.h"
+#include "p3_compute.h"
+#include "p3_schedule.h"
+#include "p3_graphics.h"
 
 int main(int argc,char**argv){
   bool listDevices=false,waveSet=false;
@@ -622,7 +637,7 @@ int main(int argc,char**argv){
     std::string v,flag=argv[i];
     flag=flag.substr(0,flag.find('='));
     if(flag!="--test" && flag!="--device" && flag!="--op" && flag!="--verify" &&
-       flag!="--wave-size" && flag!="--json") presetOverride=flag;
+       flag!="--wave-size" && flag!="--json" && flag!="--offsets") presetOverride=flag;
     if(argVal(argc,argv,i,"--test",v)) O.test=v;
     else if(argVal(argc,argv,i,"--json",v)) O.json=v;
     else if(argVal(argc,argv,i,"--device",v)) O.device=atoi(v.c_str());
@@ -648,6 +663,14 @@ int main(int argc,char**argv){
     else if(argVal(argc,argv,i,"--cs-order",v)) O.csOrder=v;
     else if(argVal(argc,argv,i,"--overlap-mode",v)) O.overlapMode=v;
     else if(argVal(argc,argv,i,"--fixed-passes",v)) O.fixedPasses=overlap::number("--fixed-passes",v,1,1000000);
+    else if(!strcmp(argv[i],"--list-p3")){
+      for(auto& c:p3::cases()) printf("%s\n",c.name.c_str());
+      return 0;
+    }
+    else if(argVal(argc,argv,i,"--offsets",v)){
+      if(v.empty()){fprintf(stderr,"--offsets needs a filename\n"); return 1;}
+      p3::offsetsFile=v;
+    }
     else if(!strcmp(argv[i],"--list-p2")){
       for(auto& c:p2::cases()) printf("%s\n",c.name.c_str());
       return 0;
@@ -670,16 +693,21 @@ int main(int argc,char**argv){
   bool doOverlap=O.test=="overlap";
   bool doP1=O.test=="p1";
   bool doP2=O.test=="p2";
-  if((doP1 || doP2) && !presetOverride.empty()){
-    fprintf(stderr,"P1/P2 use fixed presets, remove %s\n",presetOverride.c_str()); return 1;
+  bool doP3=O.test=="p3";
+  if((doP1 || doP2 || doP3) && !presetOverride.empty()){
+    fprintf(stderr,"P1/P2/P3 use fixed presets, remove %s\n",presetOverride.c_str()); return 1;
   }
   if(doP1 && !p1::select()) return 1;
   if(doP2 && !p2::select()) return 1;
+  if(doP3 && !p3::select()) return 1;
+  if(!p3::offsetsFile.empty() && p3::test.id!=50 && p3::test.id!=51){
+    fprintf(stderr,"--offsets requires P3 topic 50 or 51\n"); return 1;
+  }
   if(waveSet && p1::selected.id!=14 && p1::selected.id!=19){
     fprintf(stderr,"--wave-size requires P1 topic 14 or 19\n"); return 1;
   }
   if(p1::wave&(p1::wave-1)){fprintf(stderr,"--wave-size must be a power of two\n");return 1;}
-  bool doBaseline=baseline::isTest() || doP1 || doP2;
+  bool doBaseline=baseline::isTest() || doP1 || doP2 || doP3;
   bool rate=O.test=="all" || O.test=="triangle" || O.test=="pixel" || O.test=="texel";
   if(!rate && !doOverlap && !doBaseline){ fprintf(stderr,"unknown --test\n"); return 1; }
   if(O.fixedPasses && (!rate || !O.layers || O.fixedPasses>UINT32_MAX/O.layers)){
@@ -688,7 +716,7 @@ int main(int argc,char**argv){
   if(!doBaseline && !baseline::opt.options.empty()){
     fprintf(stderr,"this option requires a baseline test\n"); return 1;
   }
-  if(doBaseline && !doP1 && !doP2 && !baseline::validate()) return 1;
+  if(doBaseline && !doP1 && !doP2 && !doP3 && !baseline::validate()) return 1;
   bool sampleClock=doOverlap && O.overlapMode=="clock";
   if(doOverlap && !sampleClock && O.overlapMode!="trace" && O.overlapMode!="serial"){
     fprintf(stderr,"--overlap-mode expects trace, serial or clock\n"); return 1;
@@ -697,7 +725,7 @@ int main(int argc,char**argv){
     fprintf(stderr,"expected positive --repeats and --cs-order before|after\n"); return 1;
   }
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-  app.pApplicationName="vk-microbench"; app.apiVersion=p1::half()?VK_API_VERSION_1_2:VK_API_VERSION_1_0;
+  app.pApplicationName="vk-microbench"; app.apiVersion=doP3?p3::api():p1::half()?VK_API_VERSION_1_2:VK_API_VERSION_1_0;
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   ici.pApplicationInfo=&app;
   const char* featuresExt=VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
@@ -742,6 +770,7 @@ int main(int argc,char**argv){
   vkGetPhysicalDeviceQueueFamilyProperties(C.phys,&nq,qfs.data());
   C.qfam=UINT32_MAX;
   VkQueueFlags required=(baseline::compute() || (doP1 && p1::selected.id<=20))?VK_QUEUE_COMPUTE_BIT:VK_QUEUE_GRAPHICS_BIT;
+  if(doP3) required=p3::queues();
   if(doOverlap || (doP2 && p2::test.id<=36 && p2::test.id!=35 &&
                    p2::test.queue!=p2::Queue::compute)) required|=VK_QUEUE_COMPUTE_BIT;
   for(uint32_t i=0;i<nq;i++) if((qfs[i].queueFlags&required)==required){ C.qfam=i; break; }
@@ -788,13 +817,25 @@ int main(int argc,char**argv){
     fp16.shaderInt8=VK_FALSE;
     dci.pNext=&fp16;
   }
+  if(doP3){
+    if(const char* reason=p3::configure(dci,feats)){
+      fprintf(stderr,"SKIP: %s needs device support (%s)\n",p3::test.name.c_str(),reason);
+      vkDestroyInstance(C.inst,nullptr);
+      return 77;
+    }
+  }
   VK_CHECK(vkCreateDevice(C.phys,&dci,nullptr,&C.dev));
   vkGetDeviceQueue(C.dev,C.qfam,0,&C.queue);
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   pci.queueFamilyIndex=C.qfam; pci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   VK_CHECK(vkCreateCommandPool(C.dev,&pci,nullptr,&C.pool));
   if(doOverlap || doBaseline){
-    bool ok=doOverlap?overlap::run():doP1?p1::run():doP2?p2::run():baseline::run();
+    bool ok;
+    if(doOverlap) ok=overlap::run();
+    else if(doP1) ok=p1::run();
+    else if(doP2) ok=p2::run();
+    else if(doP3) ok=p3::run();
+    else ok=baseline::run();
     vkDestroyCommandPool(C.dev,C.pool,nullptr);
     vkDestroyDevice(C.dev,nullptr);
     vkDestroyInstance(C.inst,nullptr);

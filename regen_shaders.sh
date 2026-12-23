@@ -49,3 +49,20 @@ generate p2_spv.h "kScheduleVS schedule.vert -Os" "kConsumeVS schedule.vert -DCO
   "kAlternatePS schedule.frag -DSTATE -DALTERNATE -Os" \
   "kScheduleCS schedule.comp -Os" "kStreamCS schedule.comp -DMEMORY -Os" \
   "kTileVS tile.vert -Os" "kTilePS tile.frag -Os"
+
+set -- "kTail p3.comp -DSKEW -Os" "kArgs p3.comp -DARGS -Os" \
+  "kExchange p3.comp -DSHUFFLE --target-env vulkan1.1 -Os" \
+  "kIndexed p3.comp -DINDEXED --target-env vulkan1.2 -Os" \
+  "kRows p3.comp -DROWS -Os" "kBurst p3.comp -DBURST -Os" \
+  "kStreamPS stream.frag -Os" "kImageCS p3_image.comp -Os" \
+  "kImagePS p3_image.frag -Os" "kFetchPS p3_image.frag -DFETCH -Os" \
+  "kSubpassPS p3_image.frag -DSUBPASS -Os"
+for n in 1 4 16 64; do set -- "$@" "kUnroll$n p3.comp -DUNROLL=$n -Os"; done
+for n in 1 2 4 8; do set -- "$@" "kChains$n p3.comp -DCHASE -DCHAINS=$n -Os"; done
+for n in 1 4 8; do
+  for mode in flat noperspective smooth; do
+    set -- "$@" "kVS${n}_$mode vary.vert -DCOUNT=$n -DMODE=$mode -Os" \
+      "kPS${n}_$mode vary.frag -DCOUNT=$n -DMODE=$mode -Os"
+  done
+done
+generate p3_spv.h "$@"

@@ -6,7 +6,7 @@
 
 ## 總數與原有測項
 
-**全計畫共 40 個測試主題，已包含原有測項。** 其中 P0 有 10 項、P1 有 19 項、P2 有 11 項。40 項均已實作。P0、P1、P2 的預設清單合計 **373 組固定設定**（95 + 196 + 82），可執行的組數取決於裝置能力。
+**P0～P3 共 56 個測試主題、463 組固定設定，均已實作。** 其中 P0 有 95 組、P1 有 196 組、P2 有 82 組、[P3](#p3-找出跨幀重疊的限制與瓶頸) 有 90 組。這是四份 runner 預設清單的總數，可執行的組數取決於裝置能力。
 
 **原始測試與跨幀對照**共 23 組，含原本 19 組與 4 組跨幀對照。預設 `--test all` 仍只跑原本的 19 組。跨幀的九格是每對 frame 的觀察值，毋須為每格另跑一次。
 
@@ -76,6 +76,22 @@ python3 tools/p2.py --run --verify --out p2-checks
 - 第 33、37 項的第一個 submit 執行 CS 或 copy，第二個 submit 繪圖。相依組用 binary semaphore 等待資料供 PS 讀取。裝置只有一條通用 queue 時，雙 queue、專用 compute、專用 transfer 各跳過兩組，仍可執行 76 組。加上 `--require-all` 可要求全部支援。
 - 第 38 項以 16、32、64 px 為假設邊界，三角形兩直角邊各掃邊界前後 1 px。第 39 項的 LOAD 有獨立初始化，4× MSAA 的 DONT_CARE 只丟棄多重取樣影像，resolve 保留。第 40 項固定 256² RGBA8，觀察壓縮時另記 PS 工作量。
 - `workload_submit` 是從 0 起算的第一筆工作提交，順序依 host 呼叫計算。`workload_submits` 是要分析的提交數量。錄製時省略 `--verify`。Mesa 可用於驗證輸出與同步，效能數據取自 simulator。
+
+### P3 執行入口
+
+P3 的 16 個主題涵蓋跨幀資料相依、共享資源競爭、記憶體並行度與圖形管線。建議先錄製第 41、42、43、49 項的 27 組設定。
+
+```sh
+./build/vk-microbench --list-p3
+./build/vk-microbench --test p3 --op 41-ps-precise --json ps-dependency.json
+python3 tools/p3.py --id 41 --id 42 --id 43 --id 49 --run --out p3-first
+python3 tools/p3.py --run --verify --require-all --out p3-checks
+```
+
+- 第 41 項先做 4 次初始化，再送 4 幀工作。JSON 的 `workload_submit` 從 0 起算，`workload_submits` 是工作提交數。每幀先 draw 再 dispatch。以 `41-ps-independent`、`41-ps-execution`、`41-ps-precise`、`41-ps-all` 對照，換成 `vs` 可測 VS 消費資料的情形。
+- 第 46 項採用 Vulkan 1.3 的完整 subgroup 與裝置實際寬度。第 48 項需要 Vulkan 1.2 的 SSBO 非一致索引。第 55、56 項需要對應的 MSAA、sample shading 或 S8 stencil 支援。缺少支援時回傳 77，runner 會列為跳過。加 `--require-all` 可要求零跳過。
+- 第 50、51 項預設採假設映射，64 B cache line、64 個 set、8 個 bank、每 bank 的 row 長 8 KiB。實驗前應核對 simulator 位址映射。可用 `--offsets FILE` 指定單組位址，或用 `tools/p3.py --offsets-dir DIR` 逐組載入。格式見 [README](README.md#p3-address-maps)。
+- `--verify` 只用於功能檢查，Mesa 不收集效能。錄製時省略 `--verify`，使用外部工具擷取，再由 simulator 統計 cycle 和事件。
 
 ## 1. 先跑這四筆
 
@@ -178,6 +194,74 @@ python3 tools/p2.py --run --verify --out p2-checks
 | 39 | 現有 | tile renderer 比較 attachment CLEAR / LOAD、STORE / DONT_CARE、單 pass / 拆 pass、transient MSAA resolve | tile load/store bytes、spill 次數、外存頻寬、resolve 成本 |
 | 40 | 現有 | 若有壓縮模型，固定格式及覆蓋率，對照純色、漸層、固定亂數輸出 | 未壓縮大小與實際 bytes 比、metadata 流量、壓縮單元 busy |
 
+### P3 找出跨幀重疊的限制與瓶頸
+
+建議先跑 41、42、43、49 共 27 組。四項依序檢查工作能否提早開始、同時執行是否互相拖慢、最後少數 workgroup 是否拖長整幀，以及有多少記憶體延遲可被其他請求隱藏。這一輪只需一條支援 graphics 和 compute 的 queue。
+
+| 範圍 | 主題 | 組數 |
+|---|---|---:|
+| 41–44 | 跨幀相依、資源競爭、排程與間接命令 | 25 |
+| 45–48 | 指令擷取、跨 lane 通訊、插值與資源索引 | 24 |
+| 49–52 | 記憶體並行度、cache 衝突與 DRAM | 22 |
+| 53–56 | 圖片相依、pass 間資料傳遞、MSAA 與 stencil | 19 |
+| 合計 | 16 個主題 | **90** |
+
+#### 41–44　跨幀相依與排程
+
+| ID | 組數 | 測法與對照 | 要看的數據 |
+|---|---:|---|---|
+| 41 | 8 | 固定 4 幀，每幀先 draw 再 dispatch。CS(N) 產生下一幀 VS 或 PS 會讀的 SSBO。兩種消費階段各做獨立、只等執行、精確資料相依、全階段資料相依四組 | CS(N) 最後寫入、下一幀 VS / PS 首次發射與首次讀取、九格 overlap、batch cycles |
+| 42 | 7 | 固定繪圖負載為最小 VS 搭配 PS 串流讀，CS 分別做 ALU 與串流讀。跑繪圖單獨 1 組、CS 單獨 2 組，再各做 serial 和允許重疊的配對 4 組。兩邊使用互不相交的 buffer，配對時固定先 dispatch 再 draw，serial 在兩者間加 ALL_COMMANDS execution barrier | 各工作單獨與配對的完成時間、issue 交集、L2 miss、DRAM bytes/cycle、等待記憶體的週期 |
+| 43 | 4 | 固定 256 個 workgroup，每組 64 lanes。均勻組每 lane 做 64 次更新。其餘三種設定中，32 個 workgroup 每 lane 做 288 次，另 224 個做 32 次。較重的工作排在 group ID 前段、尾段或每 8 組一個 | 各核心實際領取順序、第一組與最後一組完成時間差、剩下 10% workgroup 未完成時的閒置核心數 |
+| 44 | 6 | 固定 64 次 draw 或 64 次 dispatch。各比較直接命令、預填 indirect buffer、CS 產生 indirect buffer。同一類別的三組採用相同參數與輸出範圍 | 命令讀取流量、前端等待、第一個 VS / CS 的發射週期、產生命令的 CS 成本 |
+
+**第 41 項怎麼隔離 barrier 的影響**
+
+1. 每幀有自己的輸出，frame 0 的輸入預先填好。獨立組與只等執行組讀另一份預填資料，內容等於前一幀的預期輸出。所有組都保留相同 CS 寫入和消費端讀取。只等執行組在下一幀的 draw 前加 CS → VS 或 CS → PS execution barrier。
+2. 兩個有資料相依的組別讀前一幀真正寫入的 buffer。兩者都對同一範圍使用 `SHADER_WRITE → SHADER_READ`。精確組指定 CS → VS 或 CS → PS，寬範圍組改為 `ALL_COMMANDS → ALL_COMMANDS`。禁止用未同步讀寫當對照。
+3. 四組逐幀比對相同的輸出。先看中間的 1→2 幀。若只有 PS 需要資料，檢查 VS 能否先發射。精確同步允許的並行程度仍取決於硬體與排程。
+
+**第 42 項怎麼解讀**　以第一筆工作可執行到整批完成的週期算 `speedup = serial_cycles / paired_cycles`。各工作再用首次發射到完成的週期算 `slowdown = paired_span / solo_span`。若有 issue 交集、speedup 接近 1、兩邊 slowdown 都增加，對照 ALU 組及 DRAM 排隊事件再判斷是否為頻寬競爭。只能取得整個 draw 的時間時，標成 graphics，不能當成 PS 單獨的時間。
+
+第 43 項三種不均勻分布的總更新量都與均勻組相同。workgroup ID 不保證執行順序，需記錄實際派發。第 44 項的 GPU 產生命令組必須用 `COMPUTE_SHADER / SHADER_WRITE → DRAW_INDIRECT / INDIRECT_COMMAND_READ` 同步，分開報告產生與消費命令的週期。
+
+若第 41 項只有寬範圍同步壓低 overlap，優先縮小同步範圍。若第 42 項兩份串流工作同時變慢，先跑第 49 項，再依 memory counter 選 50～52。若只有最後少數核心仍忙，先跑第 43 項，核對工作分配。
+
+#### 45–48　Shader 與資料傳遞
+
+| ID | 組數 | 測法與對照 | 要看的數據 |
+|---|---:|---|---|
+| 45 | 4 | 同一條 256 步整數相依鏈，迴圈展開 1 / 4 / 16 / 64 步。保持輸入與有效更新次數一致，檢查編譯後 ISA 與結果 | 實際程式碼 bytes、I-cache miss、取指停頓、分支數、暫存器與 spill。若 ISA 相同就合併解讀 |
+| 46 | 6 | CS 用 subgroup shuffle XOR 與 shared memory 加 barrier 實作相同的跨 lane 交換。各測 XOR mask 1 / 2 / subgroup 寬度的一半，固定交換輪數與輸出 | 每輪 cycles、shuffle 指令、shared replay、barrier wait。使用裝置實際 subgroup 寬度，僅測完整且寬度至少 8 的 subgroup |
+| 47 | 9 | 固定幾何與覆蓋，輸出 1 / 4 / 8 個 vec4 varying，各測 flat、noperspective、smooth。頂點的 clip w 不同，保持投影位置相同，PS 消費所有分量 | VS 匯出量、插值器 busy、PS 輸入等待、每像素 cycles。各模式依自己的插值公式驗證 |
+| 48 | 5 | 固定讀取次數，descriptor array 各項指向同一份唯讀資料。先測索引固定，再用 4 或 16 個索引，分別讓相鄰 lane 成群或交錯取用，每種索引出現次數相同 | 每個 subgroup 的不同索引數、descriptor cache miss、資源選擇序列化、資料 cache hit。核對 ISA 仍有動態索引 |
+
+#### 49–52　從相依載入追到 DRAM
+
+| ID | 組數 | 測法與對照 | 要看的數據 |
+|---|---:|---|---|
+| 49 | 8 | 延伸第 08 項。固定一個有效 lane，總工作集 64 KiB 或 8 MiB，各分為 1 / 2 / 4 / 8 條獨立的隨機 pointer chain，輪流前進。每組共做 32,760 次相依載入，另讀每條鏈的起點，回讀各鏈終點 | cycles/load、平均與峰值 outstanding misses、miss 追蹤表滿載週期、暫存器數。對照第 09 項串流頻寬 |
+| 50 | 8 | 固定 32,759 次相依載入，循環讀 4 / 8 / 16 / 32 條 cache line，各做集中在同一 cache set 與分散到不同 set 的對照。用 simulator 位址映射選址 | 各 set 的 hit、替換與 eviction、每輪 miss 數。另核對 page 數、TLB miss，避免把轉譯成本算成衝突 |
+| 51 | 3 | 固定 1,024 次非重複資料讀取與 16 組各 64 個 invocation，依 DRAM 映射建立同 bank 同 row 連讀、同 bank 不同 row 交替、分散多 bank 三種序列。核對到達控制器的實際順序 | row hit / conflict、ACT / PRE 次數、bank busy、排隊與服務週期、實際 DRAM bytes |
+| 52 | 3 | 固定讀寫比例 1:1、總 bytes、分離的讀寫位址及連續存取順序。每 1 / 4 / 16 批請求切換讀寫方向，讀取結果另存 checksum | 控制器實際讀寫切換次數、write queue 深度、排空週期、匯流排利用率。核對 cache 合併與延後回寫 |
+
+第 49 項每條鏈內的下一個位址取決於前一筆資料，各鏈間不共享節點。記錄實際 miss 比例，不能假設 8 MiB 必定超過 L2。第 50、51 項需能確認位址對應的 set、bank 或 row。若只有 Vulkan 虛擬位址，保留位址序列與實測事件，將無法確認的映射標成未知。第 52 項以控制器實際看到的切換為準，不能由 shader 指令順序直接推算。
+
+#### 53–56　Render pass 與固定功能單元
+
+| ID | 組數 | 測法與對照 | 要看的數據 |
+|---|---:|---|---|
+| 53 | 8 | CS storage image 寫入或 PS color attachment 寫入，下一個 draw 的 PS 讀同一張圖。各比較消費端 GENERAL / SHADER_READ_ONLY_OPTIMAL，以及精確 / ALL_COMMANDS 同步。兩種同步都保留正確寫入與讀取 access mask | 最後寫入至首次可讀的間隔、layout transition、flush / invalidate、外存流量、逐像素驗證 |
+| 54 | 4 | 固定兩次全螢幕 draw，第二次只讀同座標像素。比較同一 render pass 的 input attachment 與拆 pass 後 texelFetch，分別用 RGBA8 / RGBA16F。兩路都保留中間圖的 STORE | 中間圖讀寫 bytes、tile reload、pass 切換成本。前者用 BY_REGION subpass dependency，後者用 image barrier |
+| 55 | 3 | 固定 4× MSAA、全覆蓋與相同 resolve，對照關閉 sample shading、開啟且 minSampleShading 為 0.5 / 1.0。避免使用會強制逐樣本執行的內建值 | PS invocations/pixel、covered samples、resolve bytes。記錄實際執行次數，0.5 只規定下限 |
+| 56 | 4 | 關閉 depth，預填 stencil 後畫同一個全螢幕三角形。對照全通過、全拒絕、半屏通過、棋盤格 50% 通過。PS 無 discard、深度輸出或副作用 | stencil reject、PS invocations、helper lanes、每個通過像素的 cycles。兩種 50% 圖樣應有相同通過數 |
+
+**功能驗證與結果判讀**
+
+- 每組記錄 `topic`、參數、seed、有效工作量、資源大小、工作提交範圍及必要功能。第 46、48、55 項先檢查 subgroup shuffle、對應 descriptor 類型的 non-uniform indexing、sampleRateShading。裝置不支援就列為跳過，保留原因。
+- 功能驗證用 Mesa 26.2.2、Khronos validation 和同步驗證。以 CPU 參考值比對 buffer 或像素，浮點與插值先定容許誤差。第 43 項依 group ID 驗證更新次數，第 44 項另驗證間接命令內容與範圍。
+- simulator 擷取固定工作量，移除驗證回讀，不插入時間查詢或額外等待。初始化、必要的預熱與量測區間分開標記。缺少 counter 記為 N/A，缺少架構模型時不作該項歸因。
+
 ## 3. 第一輪怎麼排
 
 | 順序 | 建議實驗 | 這輪要回答的問題 |
@@ -186,6 +270,7 @@ python3 tools/p2.py --run --verify --out p2-checks
 | B | 02、10、21、27，各先取兩個端點 | 改變在途幀數、圖層、幾何及取樣負載，counter 是否往預期方向變化？ |
 | C | 03、05、06、08、09 | 固定成本、單 stage 吞吐、算術延遲、記憶體延遲與頻寬各是多少？ |
 | D | 30、31、32，其他依瓶頸選擇 | 能否用單元基準解釋混合負載？哪個相依性或資源讓重疊消失？ |
+| E | 41、42、43、49 | 是相依範圍過大、共用資源競爭、工作分配不均，還是可並行的記憶體請求太少？ |
 
 **現有三項 rate 測試的注意事項**
 

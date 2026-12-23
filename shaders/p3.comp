@@ -1,0 +1,111 @@
+#version 450
+#ifdef SHUFFLE
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+#ifdef INDEXED
+#extension GL_EXT_nonuniform_qualifier : require
+#endif
+#if defined(SHUFFLE)
+layout(local_size_x=128) in;
+#elif defined(CHASE)
+layout(local_size_x=1) in;
+#else
+layout(local_size_x=64) in;
+#endif
+layout(push_constant) uniform Control { uint a,b,steps; } pc;
+layout(std430,binding=0) writeonly buffer Output {uint dst[];};
+#ifdef INDEXED
+layout(std430,binding=1) readonly volatile buffer Inputs {uint words[];} src[16];
+#elif defined(CHASE) || defined(ROWS) || defined(BURST)
+layout(std430,binding=1) readonly volatile buffer Input {uint src[];};
+#endif
+#ifdef SHUFFLE
+shared uint tile[128];
+#endif
+#define STEP(x) x=((x)^((x)>>13))*1664525u+1013904223u
+#define FOUR(x) STEP(x); STEP(x); STEP(x); STEP(x)
+#define SIXTEEN(x) FOUR(x); FOUR(x); FOUR(x); FOUR(x)
+
+void main(){
+  uint id=gl_GlobalInvocationID.x;
+#ifdef SKEW
+  uint g=gl_WorkGroupID.x;
+  bool heavy=pc.a==1u?g<32u:pc.a==2u?g>=224u:g%8u==0u;
+  uint n=pc.a==0u?64u:heavy?288u:32u;
+  uint x=id;
+  for(uint i=0u;i<n;i++){STEP(x);}
+  dst[id]=x;
+#elif defined(ARGS)
+  if(pc.a==0u){
+    dst[4*id]=384u; dst[4*id+1]=1u; dst[4*id+2]=384u*id; dst[4*id+3]=0u;
+  }else{
+    dst[3*id]=16u; dst[3*id+1]=1u; dst[3*id+2]=1u;
+  }
+#elif defined(UNROLL)
+  uint x=id;
+  for(uint i=0u;i<256u/UNROLL;i++){
+#if UNROLL == 1
+    STEP(x);
+#elif UNROLL == 4
+    FOUR(x);
+#elif UNROLL == 16
+    SIXTEEN(x);
+#else
+    SIXTEEN(x); SIXTEEN(x); SIXTEEN(x); SIXTEEN(x);
+#endif
+  }
+  dst[id]=x;
+#elif defined(SHUFFLE)
+  uint lane=gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID;
+  uint pos=gl_WorkGroupID.x*128u+lane;
+  uint v=pos;
+  for(uint i=0u;i<pc.steps;i++){
+    if(pc.b==0u) v=subgroupShuffleXor(v,pc.a);
+    else{
+      tile[lane]=v;
+      barrier();
+      v=tile[lane^pc.a];
+      barrier();
+    }
+    STEP(v);
+  }
+  dst[pos]=v;
+#elif defined(INDEXED)
+  uint lane=gl_LocalInvocationIndex;
+  uint slot=pc.b==0u?lane/(64u/pc.a):lane%pc.a;
+  uint sum=0u;
+  for(uint i=0u;i<16u;i++) sum+=src[nonuniformEXT(slot)].words[id+4096u*i];
+  dst[id]=sum;
+#elif defined(CHASE)
+  // Make every independent load explicit in SPIR-V, without a dynamically
+  // indexed private array or an inner loop over chain count.
+#if CHAINS == 1
+#define EACH(F) F(0)
+#elif CHAINS == 2
+#define EACH(F) F(0) F(1)
+#elif CHAINS == 4
+#define EACH(F) F(0) F(1) F(2) F(3)
+#else
+#define EACH(F) F(0) F(1) F(2) F(3) F(4) F(5) F(6) F(7)
+#endif
+#define INIT(i) uint v##i=src[i];
+#define ADVANCE(i) v##i=src[v##i];
+#define SAVE(i) dst[i]=v##i;
+  EACH(INIT)
+  for(uint j=0u;j<pc.steps;j++){ EACH(ADVANCE) }
+  EACH(SAVE)
+#elif defined(ROWS)
+  // Offsets are in words. Every invocation visits a different cache line.
+  dst[id]=src[src[id]];
+#elif defined(BURST)
+  uint sum=0u;
+  for(uint base=0u;base<64u;base+=pc.a){
+    for(uint j=0u;j<pc.a;j++) sum+=src[id+(base+j)*4096u];
+    for(uint j=0u;j<pc.a;j++){
+      uint k=id+(base+j)*4096u;
+      dst[k]=k*1664525u+1013904223u;
+    }
+  }
+  dst[262144u+id]=sum;
+#endif
+}
