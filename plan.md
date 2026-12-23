@@ -6,7 +6,7 @@
 
 ## 總數與原有測項
 
-**P0～P5 共 88 個測試主題、676 組固定設定，均已實作。** P0 有 95 組、P1 有 196 組、P2 有 82 組、[P3](#p3-找出跨幀重疊的限制與瓶頸) 有 90 組、[P4](#p4-穩態吞吐跨幀相依與硬體利用率) 有 107 組、[P5](#p5-跨幀延遲與資料重用) 有 106 組。這是六份 runner 預設清單的總數，可執行的組數取決於裝置能力。
+**P0～P6 共 96 個測試主題、707 組固定設定，均已實作。** P0 有 95 組、P1 有 196 組、P2 有 82 組、[P3](#p3-找出跨幀重疊的限制與瓶頸) 有 90 組、[P4](#p4-穩態吞吐跨幀相依與硬體利用率) 有 107 組、[P5](#p5-跨幀延遲與資料重用) 有 106 組、[P6](#p6-ray-tracing) 有 31 組。這是七份 runner 預設清單的總數，可執行的組數取決於裝置能力。
 
 **原始測試與跨幀對照**共 23 組，含原本 19 組與 4 組跨幀對照。預設 `--test all` 仍只跑原本的 19 組。跨幀的九格是每對 frame 的觀察值，毋須為每格另跑一次。
 
@@ -123,6 +123,22 @@ python3 tools/p5.py --run --verify --require-all --out p5-checks
 - 每組只執行一批工作。擷取時省略 `--verify`，以 JSON 的 `workload_submit` 和 `workload_submits` 取出工作區間。第 74 項的 32 次上傳、第 87 項回讀四個 sample 的驗證 pass 都在區間外。
 - 第 74 項名稱依序標示讀歷史資料的 stage、CS 的影像來源、下一幀的歷史來源。例如 `74-ps-image-history` 兩段都讀實際輸出，`74-ps-copy-history` 只有 CS 讀預填影像，`74-ps-copy-copy` 兩段都讀副本。
 - 第 78 項的 subgroup 組需 Vulkan 1.1 compute subgroup 的 BASIC 和 ARITHMETIC，另兩種 shared 路徑可獨立執行。第 87 項需可取樣的 4× RGBA8 color attachment。不支援時程式回傳 77，runner 會列出原因。省略 `--require-all` 可允許跳過。
+
+### P6 執行入口
+
+第 89～96 項共 31 組，是 ray tracing 專項。先錄第 89、90 項，確認 traversal 隨場景規模和 ray coherence 的變化，再用第 94 項看 AS build/update 成本。
+
+```sh
+./build/vk-microbench --list-p6
+./build/vk-microbench --test p6 --op 90-random --json random.json
+python3 tools/p6.py --id 89 --id 90 --run --out p6-first
+python3 tools/p6.py --run --verify --require-all --out p6-checks
+```
+
+- 每組固定發射 256×256 條 ray，一次 dispatch（第 95 項 pipeline 組為一次 traceRays）。擷取時省略 `--verify`，以 JSON 的 `workload_submit` 和 `workload_submits` 取出工作區間；上傳和（第 94 項以外）AS build 都在區間外。
+- `--verify` 回讀每條 ray 的結果，將命中數與 CPU 解析式參考值 `expected_hits` 比對；隨機方向和 alpha 組容許 `hit_tolerance` 內的浮點邊界差異。
+- P6 需 Vulkan 1.2 加 `VK_KHR_acceleration_structure`、`VK_KHR_ray_query`；第 95 項 pipeline 組另需 `VK_KHR_ray_tracing_pipeline`。不支援時程式回傳 77，runner 會列出原因。省略 `--require-all` 可允許跳過。
+- **P6 尚未在 ray tracing 硬體上驗證**：場景和 `--verify` 期望值都是解析式推導，第一次在真硬體（或 simulator）上跑時請把命中數超出 `hit_tolerance` 的組別回報，不要直接當成效能結論。
 
 ## 1. 先跑這四筆
 
@@ -453,6 +469,33 @@ python3 tools/p5.py --run --verify --require-all --out p5-checks
 
 - 固定每組工作量與 seed。Mesa 26.2.2 只做 CPU 參考值比對、Khronos validation 和同步驗證。擷取時排除初始化和驗證回讀，不加 timestamp query、shader clock 或量測用等待。所有效能結論使用 simulator 的 cycle 與事件。
 - 功能或裝置限制不符時列為跳過並保留原因。缺少可觀測事件時填 N/A。cache 測試要記錄初始狀態、實際位址映射和請求抵達順序，無法確認的硬體機制保留為待驗證假設。
+
+### P6 ray tracing
+
+P0～P5 覆蓋 raster、compute、memory 和排程，但完全沒碰 traversal。P6 用固定的 256×256 ray 網格和確定性場景，逐一隔離 BVH 規模、ray coherence、命中行為、alpha test、instance 數、AS build/update、ray pipeline 與 ray query 的差異，以及場景佈局對 BVH 形狀的影響。建議先跑 **89、90、94，共 12 組**。
+
+| ID | 組數 | 測法與對照 | 要看的數據 |
+|---|---:|---|---|
+| 89 | 4 | coherent primary ray 打格狀平面，三角形數 512 / 8,192 / 131,072 / 524,288，ray 數固定 | traversal 步數、BVH node 存取、每 ray cycles 隨場景規模的斜率 |
+| 90 | 4 | 固定 8,192 三角形和 ray 數，比較 coherent、origin jitter、隨機方向、bounce 式方向（origin 在平面上、方向朝上半球） | 同一 wave 內 ray 的路徑分歧、node cache 命中、stack 深度 |
+| 91 | 4 | closest-hit 與 terminate-on-first-hit（shadow ray 式）各打全覆蓋和 1/4 覆蓋場景 | 提早結束省下的 traversal、miss ray 的成本下限 |
+| 92 | 4 | opaque 幾何對照 non-opaque alpha test，candidate 接受密度 75 / 50 / 25%（以 primitive ID hash 決定） | candidate 數量、any-hit 式處理成本、被拒絕後繼續 traversal 的代價 |
+| 93 | 4 | 同一個 BLAS 以 1 / 16 / 256 / 4,096 個 instance 拼滿畫面，總三角形數固定 8,192 | TLAS traversal 成本、instance transform 讀取、BLAS 重用效果 |
+| 94 | 4 | AS build、rebuild、單次 update、8 輪「改頂點 + update + trace」都放進擷取區間 | build/update cycles、scratch 流量、update 後 traversal 是否變慢 |
+| 95 | 3 | 同場景同 ray 比較 compute ray query、ray pipeline、pipeline 加 any-hit alpha test（密度 50%） | shader 啟動與 SBT 成本、any-hit shader 呼叫次數、兩條路徑的 traversal 差異 |
+| 96 | 4 | 固定 8,192 三角形，比較均勻格狀、16 個叢集、長薄三角形、8,192 層重疊大三角形 | BVH 形狀與重疊 AABB 的影響、node 訪問數、命中距離分布 |
+
+**判讀方式**
+
+- 每組 JSON 記錄 `rays`、`triangles`、`instances`、`expected_hits` 和區間內的 `builds_in_window` / `updates_in_window`。先核對命中數與 `expected_hits` 的差距在 `hit_tolerance` 內，再解讀 cycle；命中數不對代表場景或同步有問題，不是效能現象。
+- 第 90 項四組的命中數不同（隨機和 bounce 方向有 miss），比較時用每 ray 和每命中 ray 兩種分母，並對照第 91 項的 miss 成本下限。
+- 第 94 項的 build 組用 `PREFER_FAST_BUILD`、其餘用 `PREFER_FAST_TRACE`，update 組在 setup 先把平面移高 0.5 再於區間內 update；animated 組每輪把平面 z 在 0 和 0.05 間切換。比較 update 與 rebuild 時要把後續 trace 的 traversal 變化一起算。
+- 第 92、95 項的 alpha 接受規則是 `hash(primitiveID) % 100 < density`，CPU 參考值用同一規則逐 ray 推導命中三角形，因此密度掃描的命中數是解析值，不是統計估計。
+
+**P6 實作與驗收條件**
+
+- 固定每組工作量與 seed，不做校正、不插 timestamp query。擷取時排除上傳、setup build 和驗證回讀；效能結論使用 simulator 的 cycle 與事件。
+- 裝置缺少 RT extension 或 feature 時回傳 77 並保留原因。**本系列尚未在 ray tracing 硬體上驗證**，`--verify` 期望值為解析式推導；第一次實跑的命中數比對就是功能驗收，超出容許範圍先查場景、barrier 和 descriptor，不要調整容許值掩蓋問題。
 
 ## 3. 第一輪怎麼排
 

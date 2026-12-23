@@ -1,0 +1,31 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#include "p6_ray.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1) buffer Output { uvec4 result[]; } outBuf;
+layout(push_constant) uniform Push { P6Params p; };
+
+void main() {
+  uint index = gl_GlobalInvocationID.x;
+  if (index >= p.raysX * p.raysY) return;
+  vec3 origin, dir;
+  p6Ray(index, p, origin, dir);
+  rayQueryEXT query;
+  rayQueryInitializeEXT(query, tlas, p.flags, 0xff, origin, 0.001, dir, p.tmax);
+  while (rayQueryProceedEXT(query)) {
+    if (rayQueryGetIntersectionTypeEXT(query, false) ==
+            gl_RayQueryCandidateIntersectionTriangleEXT &&
+        p6Accept(rayQueryGetIntersectionPrimitiveIndexEXT(query, false), p.density))
+      rayQueryConfirmIntersectionEXT(query);
+  }
+  bool hit = rayQueryGetIntersectionTypeEXT(query, true) ==
+             gl_RayQueryCommittedIntersectionTriangleEXT;
+  outBuf.result[index] = uvec4(
+      hit ? 1u : 0u,
+      hit ? uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true)) : 0xffffffffu,
+      hit ? uint(rayQueryGetIntersectionInstanceIdEXT(query, true)) : 0xffffffffu,
+      hit ? floatBitsToUint(rayQueryGetIntersectionTEXT(query, true)) : 0u);
+}

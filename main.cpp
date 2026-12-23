@@ -40,6 +40,7 @@ static void usage(){
 "vk-microbench - offscreen rates and fixed simulator workloads\n"
 "Usage: vk-microbench [options]\n"
 "  --test triangle|pixel|texel|all|overlap   (default all: three rate tests)\n"
+"  --test p6 --op NAME   see --list-p6, --verify for output checks\n"
 "  --test p5 --op NAME   see --list-p5, --verify for output checks\n"
 "  --test p4 --op NAME   see --list-p4, --verify for output checks\n"
 "  --test p3 --op NAME   see --list-p3, --offsets FILE for topics 50/51\n"
@@ -649,6 +650,8 @@ static bool benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texS
 #include "p5_schedule.h"
 #include "p5_compute.h"
 #include "p5_graphics.h"
+#include "p6.h"
+#include "p6_rt.h"
 
 int main(int argc,char**argv){
   bool listDevices=false,waveSet=false;
@@ -683,6 +686,10 @@ int main(int argc,char**argv){
     else if(argVal(argc,argv,i,"--cs-order",v)) O.csOrder=v;
     else if(argVal(argc,argv,i,"--overlap-mode",v)) O.overlapMode=v;
     else if(argVal(argc,argv,i,"--fixed-passes",v)) O.fixedPasses=overlap::number("--fixed-passes",v,1,1000000);
+    else if(!strcmp(argv[i],"--list-p6")){
+      for(auto& c:p6::cases()) printf("%s\n",c.name.c_str());
+      return 0;
+    }
     else if(!strcmp(argv[i],"--list-p5")){
       for(auto& c:p5::cases()) printf("%s\n",c.name.c_str());
       return 0;
@@ -724,15 +731,17 @@ int main(int argc,char**argv){
   bool doP3=O.test=="p3";
   bool doP4=O.test=="p4";
   bool doP5=O.test=="p5";
-  bool preset=doP1 || doP2 || doP3 || doP4 || doP5;
+  bool doP6=O.test=="p6";
+  bool preset=doP1 || doP2 || doP3 || doP4 || doP5 || doP6;
   if(preset && !presetOverride.empty()){
-    fprintf(stderr,"P1/P2/P3/P4/P5 use fixed presets, remove %s\n",presetOverride.c_str()); return 1;
+    fprintf(stderr,"P1/P2/P3/P4/P5/P6 use fixed presets, remove %s\n",presetOverride.c_str()); return 1;
   }
   if(doP1 && !p1::select()) return 1;
   if(doP2 && !p2::select()) return 1;
   if(doP3 && !p3::select()) return 1;
   if(doP4 && !p4::select()) return 1;
   if(doP5 && !p5::select()) return 1;
+  if(doP6 && !p6::select()) return 1;
   if(!p3::offsetsFile.empty() && p3::test.id!=50 && p3::test.id!=51){
     fprintf(stderr,"--offsets requires P3 topic 50 or 51\n"); return 1;
   }
@@ -761,6 +770,7 @@ int main(int argc,char**argv){
   app.pApplicationName="vk-microbench"; app.apiVersion=doP3?p3::api():p1::half()?VK_API_VERSION_1_2:VK_API_VERSION_1_0;
   if(doP4) app.apiVersion=p4::api();
   if(doP5) app.apiVersion=p5::api();
+  if(doP6) app.apiVersion=p6::api();
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   ici.pApplicationInfo=&app;
   const char* featuresExt=VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
@@ -808,6 +818,7 @@ int main(int argc,char**argv){
   if(doP3) required=p3::queues();
   if(doP4) required=p4::queues();
   if(doP5) required=p5::queues();
+  if(doP6) required=p6::queues();
   if(doOverlap || (doP2 && p2::test.id<=36 && p2::test.id!=35 &&
                    p2::test.queue!=p2::Queue::compute)) required|=VK_QUEUE_COMPUTE_BIT;
   for(uint32_t i=0;i<nq;i++) if((qfs[i].queueFlags&required)==required){ C.qfam=i; break; }
@@ -858,6 +869,7 @@ int main(int argc,char**argv){
   if(doP3) reason=p3::configure(dci,feats);
   if(doP4) reason=p4::configure(feats);
   if(doP5) reason=p5::configure();
+  if(doP6) reason=p6::configure(dci,feats);
   if(reason){
     fprintf(stderr,"SKIP: %s needs device support (%s)\n",baseline::opt.op.c_str(),reason);
     vkDestroyInstance(C.inst,nullptr);
@@ -876,6 +888,7 @@ int main(int argc,char**argv){
     else if(doP3) ok=p3::run();
     else if(doP4) ok=p4::run();
     else if(doP5) ok=p5::run();
+    else if(doP6) ok=p6::run();
     else ok=baseline::run();
     vkDestroyCommandPool(C.dev,C.pool,nullptr);
     vkDestroyDevice(C.dev,nullptr);

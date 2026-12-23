@@ -29,5 +29,7 @@ if(BUILD_TESTING)
              ${CMAKE_CURRENT_SOURCE_DIR}/tests/p4_cases.py $<TARGET_FILE:vk-microbench>)
     add_test(NAME simulator-p5 COMMAND ${Python3_EXECUTABLE}
              ${CMAKE_CURRENT_SOURCE_DIR}/tests/p5_cases.py $<TARGET_FILE:vk-microbench>)
+    add_test(NAME simulator-p6 COMMAND ${Python3_EXECUTABLE}
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/p6_cases.py $<TARGET_FILE:vk-microbench>)
   endif()
 endif()

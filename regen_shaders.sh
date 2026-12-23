@@ -95,3 +95,10 @@ generate p5_graphics_spv.h "kP5Instance16 p5_graphics.vert -DATTRS=1 -Os" \
   "kP5Vertex64 p5_graphics.vert -DATTRS=4 -DVERTEX -Os" "kP5Flat p5_graphics.frag -DFLAT -Os" \
   "kP5Mask p5_graphics.frag -DMASK -Os" "kP5Inspect p5_graphics.frag -DINSPECT -Os" \
   "kP5Array p5_graphics.frag -Os" "kP5Atlas p5_graphics.frag -DATLAS -Os"
+
+generate p6_spv.h "kP6RayQuery p6_ray.comp --target-env vulkan1.2 -Os" \
+  "kP6Anim p6_anim.comp -Os" \
+  "kP6Raygen p6.rgen --target-env vulkan1.2 -Os" \
+  "kP6Miss p6.rmiss --target-env vulkan1.2 -Os" \
+  "kP6Closest p6.rchit --target-env vulkan1.2 -Os" \
+  "kP6AnyHit p6.rahit --target-env vulkan1.2 -Os"

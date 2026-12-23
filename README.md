@@ -46,7 +46,7 @@ Debian/Ubuntu: `sudo apt install libvulkan-dev glslang-tools mesa-vulkan-drivers
 
 ## Fixed workloads for simulator captures
 
-The P0–P5 catalogs contain **676 fixed cases across 88 topics**. For
+The P0–P6 catalogs contain **707 fixed cases across 96 topics**. For
 multi-frame captures, start with [P4 topic 57](#p4-simulator-workloads)
 and compare each 32-frame batch against its serialized control.
 
@@ -476,6 +476,43 @@ direct dependency. In topic 75 the extra `before_consumer` row intersects
 CS with the union of all preceding PS intervals. Missing identifiers or
 unobserved stages yield N/A. Zero overlap requires observed activity on
 both sides.
+
+## P6 ray tracing workloads
+
+The [P6 plan](plan.md#p6-ray-tracing) adds **31 fixed cases** for the ray
+traversal path. Every case casts the same 256×256 ray grid in one dispatch
+(or one `traceRays` in topic 95) against a deterministic scene. Capture
+externally without `--verify`; the zero-based `workload_submit` excludes
+uploads and, except in topic 94, the acceleration structure builds.
+`--verify` reads back the per-ray results and compares the hit count with
+an analytic CPU reference (`expected_hits` in the manifest, with
+`hit_tolerance` for cases where float edge effects can flip a few rays).
+
+```sh
+./build/vk-microbench --list-p6
+./build/vk-microbench --test p6 --op 90-random --json random.json
+python3 tools/p6.py --id 89 --id 90 --run --out p6-first
+python3 tools/p6.py --run --verify --require-all --out p6-checks
+```
+
+| ID | Cases | Controlled workload |
+|---|---:|---|
+| 89 | 4 | Coherent primary rays against a grid plane of 512 to 524,288 triangles. |
+| 90 | 4 | Coherent, jittered-origin, random-direction and bounce-like rays at a fixed scene and ray count. |
+| 91 | 4 | Closest-hit vs terminate-on-first-hit traversal, hit-heavy vs quarter-coverage scenes. |
+| 92 | 4 | Opaque geometry vs alpha-tested candidates accepted at 75/50/25% density in the ray query loop. |
+| 93 | 4 | 1 to 4,096 TLAS instances of one BLAS at a fixed total of 8,192 triangles. |
+| 94 | 4 | BLAS/TLAS build, rebuild, single update, and 8 animated update+trace rounds inside the capture window. |
+| 95 | 3 | The same scene and rays via compute ray query, the ray pipeline, and the pipeline with an any-hit alpha test. |
+| 96 | 4 | Grid, clustered, long-thin and overlapping-triangle layouts at a fixed 8,192 triangles. |
+
+P6 needs Vulkan 1.2 with `VK_KHR_acceleration_structure` and
+`VK_KHR_ray_query`; topic 95 pipeline cases also need
+`VK_KHR_ray_tracing_pipeline`. Unsupported cases return 77 and are reported
+as skips; use `--require-all` to fail on any skip. P6 has not yet been
+verified on ray tracing hardware: the scenes and `--verify` expectations
+are analytic, so treat the first hardware run as the functional check and
+report any hit-count mismatch beyond `hit_tolerance`.
 
 ## Cross-frame overlap
 
