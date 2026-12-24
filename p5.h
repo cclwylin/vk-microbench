@@ -100,7 +100,7 @@ static bool compute(Manifest& m);
 static bool graphics(Manifest& m);
 static bool run(){
   Manifest m;
-  m.field("topic",test.id); m.field("queue_family",C.qfam);
+  m.field("topic",test.id);
   bool ok=test.id<=76?schedule(m):test.id<=84?compute(m):graphics(m);
   if(!ok) return baseline::fail("P5 workload or output check failed");
   return m.write();

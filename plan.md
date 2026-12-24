@@ -17,6 +17,27 @@
 | Texel | 1024² nearest / linear，加上 256²、4096² linear | 4 | 27、28 |
 | Overlap | CS before / after × trace / serial | 4 | 01，延伸至 02、32 |
 
+### 依硬體問題選測項
+
+| 階段 | 主題 | 先看哪個問題 | 建議對照 |
+|---|---|---|---|
+| P0 | 01–10 | 前端提交、VS／PS／CS、算術與記憶體基準 | 01 同一 CS 順序的 trace 與 serial、06 相依鏈、08 chase、09 copy |
+| P1 | 11–29 | SIMT 分支、LDS、原子單元、光柵與取樣 | 14 分支遮罩、18 shared stride、19 同址競爭、25 深度、29 mip |
+| P2 | 30–40 | 佇列、同步、資源相依與 tile 儲存 | 32 producer／consumer、33 跨佇列、39 load／store |
+| P3 | 41–56 | 在途工作、subgroup、快取與 render pass 邊界 | 46 shuffle、50–51 位址、54 subpass、55 MSAA、56 stencil |
+| P4 | 57–72 | 穩態排程、跨幀依賴、lane 利用率與記憶體寫入 | 57 連續 32 幀、58 event／barrier、60 提交切分、63 ballot、64 atomic |
+| P5 | 73–88 | 跨幀延遲、資料重用、reduction、頂點讀取與 sample mask | 74 history、78 reduction、85 instance、87 MSAA 寫入 |
+| P6 | 89–96 | BVH 遍歷、加速結構建置與光線管線 | 92 alpha、94 更新、95 query／pipeline、96 場景布局 |
+
+**執行順序**　先用 `--profile smoke --run --verify --strict-validation --timeout 90` 做功能檢查。七份 runner 合計選 17 案，其中 P0 的記憶體預設縮到 4 KiB。驗證層須另行啟用。擷取時移除 `--verify` 並關閉驗證層，每批使用獨立目錄。`--profile trace` 每題取第一案，共 96 案。`--profile full` 保留 707 案的預設矩陣。要看成對的 trace／serial，請用 `python3 tools/p0.py --profile full --id 1` 列出四案。
+
+**跨批次比對**　simulator 的 `run_id` 沿用 JSON 的 `case_id`。工作範圍為 `[workload_submit, workload_submit + workload_submits)`，`submit_count` 另計整個行程含上傳和驗證讀回的提交總數。先檢查裝置 UUID、驅動、啟用功能、SPIR-V 指紋與工作參數，再解讀 cycle 差異。用 `python3 tools/captures.py new --baseline old --overlap new.csv --baseline-overlap old.csv > diff.csv` 逐案比對。兩份 CSV 均由 `tools/overlap_cycles.py` 產生。圖像與 CS checksum 只做功能檢查，跨驅動的浮點結果可能不同。
+
+### 後續可做的圖形對照
+
+- **Dynamic rendering**　先用相同的 256² RGBA8、全螢幕 draw、load／store 與同步範圍，比較傳統 render pass 與 Vulkan 1.3 的 `vkCmdBeginRendering`。量測前核對影像與 barrier，接著觀察前端命令、tile load／store 和 batch 切分。這條路徑尚未實作。
+- **各向異性過濾**　現有 texel 可設定 `--aniso`。若要比較實際 tap 數，下一步是加入固定 UV 梯度比的變體，逐級掃描上限並核對 sampler counter。只改上限無法保證取樣器增加 tap 數。
+
 ### P0 執行入口
 
 P0 的 10 個主題都有固定工作量模式。預設矩陣共 **95 組**，包含上述 4 組跨幀對照，與原有設定有重疊，不將兩份清單直接相加。
@@ -55,6 +76,12 @@ python3 tools/p1.py --run --verify --require-all --out p1-checks
 - 錄製時省略 `--verify`，用 JSON 中從 0 起算的 `workload_submit` 定位工作。P1 不做校正或計時。效能與 counter 由 simulator 取得。
 - 功能檢查時加 `--verify`，在工作完成後回讀，與 CPU 計算值、像素覆蓋或取樣結果比對。每次使用新的輸出目錄。`11-fp16` 需要 Vulkan 1.2 的 `shaderFloat16`，不支援時跳過，加上 `--require-all` 會將跳過視為失敗。
 - 第 14、19 項的 `--wave-size` 預設為 32，只控制邏輯分組。第 16 項用 8 MiB 工作集製造 cache 壓力，是否驅逐要看 counter。第 17 項以 4 KiB page、64 B cache line 計算位址。第 19 項的跨 workgroup 共用位址只適用於 SSBO。
+
+### P1 額外邊界掃描
+
+- **14 分支比例**　`--test p1 --op 14-prefix-7 --wave-size 32` 讓每組前 7 個 lane 走第一條路徑。對每個寬度 W，從 0、1、W/2、W−1、W 開始看 active lane、branch 與發射週期。N 可取 0 到 W，五種寬度共 129 組參數。邏輯分組無法指定實體 subgroup 寬度，請搭配 ISA 檢查編譯器是否改用 predication。
+- **19 原子競爭**　`19-ssbo-fan-N` 和 `19-shared-fan-N` 讓相鄰 N 個 lane 共用同一計數器，N 可選 1、2、4、8、16、32、64。兩種記憶體共 14 組參數，每組維持 131072 次 atomic add，觀察序列化與 replay。指定的 N 不受 `--wave-size` 影響。
+- 這些選用組合包含對照端點，未加入固定清單。掃多種 wave 寬度時，把寬度寫進 `--case-id` 和檔名，例如 `14-prefix-7-w32`。
 
 ### P2 執行入口
 

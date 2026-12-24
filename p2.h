@@ -136,7 +136,7 @@ static bool schedule(Manifest& m);
 static bool tiles(Manifest& m);
 static bool run(){
   Manifest m;
-  m.field("topic",test.id); m.field("queue_family",C.qfam);
+  m.field("topic",test.id);
   bool ok=test.id<38?schedule(m):tiles(m);
   if(!ok) return baseline::fail("P2 workload or output check failed");
   return m.write();

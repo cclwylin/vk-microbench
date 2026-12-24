@@ -17,7 +17,7 @@
   fprintf(stderr,"Vulkan error %d at %s:%d\n",(int)r,__FILE__,__LINE__); exit(1);} }while(0)
 
 struct Options{
-  std::string test="all", json, topology="list", format="rgba8", filter="linear";
+  std::string test="all", json, caseId, topology="list", format="rgba8", filter="linear";
   int device=-1, repeats=5;
   double targetMs=200.0;
   uint32_t triangles=1000000, width=1920, height=1080, layers=16;
@@ -25,7 +25,7 @@ struct Options{
   uint32_t frames=2, iterations=128, fixedPasses=0;
   std::string csOrder="after", overlapMode="trace";
   float aniso=1.0f;
-  bool depth=false, blend=false, sweep=true;
+  bool depth=false, blend=false, sweep=true, verifyGraphics=false;
 };
 static Options O;
 
@@ -46,11 +46,15 @@ static void usage(){
 "  --test p3 --op NAME   see --list-p3, --offsets FILE for topics 50/51\n"
 "  --test p2 --op NAME   use --list-p2 for all presets, --verify for output checks\n"
 "  --test p1 --op NAME   use --list-p1 for all presets, --wave-size 4/8/16/32/64\n"
+"    extra P1 ops: 14-prefix-N, 19-ssbo-fan-N, 19-shared-fan-N\n"
 "  --test command|stage|fma|memory   (one fixed simulator workload)\n"
 "  --fixed-passes N      rate tests: one recording, no timing/calibration\n"
 "  --no-sweep            run single config from flags below\n"
 "  --device N            physical device index (see --list-devices)\n"
 "  --list-devices\n"
+"  --verify              read back supported workloads, including overlap trace/serial\n"
+"                        and pixel --no-sweep --fixed-passes N --format rgba8\n"
+"  --case-id NAME        stable capture ID for JSON and simulator joins\n"
 "  --json FILE           also write JSON results\n"
 "  --repeats N           measured repeats, median reported (default 5)\n"
 "  --target-ms MS        calibration target per repeat (default 200)\n"
@@ -85,6 +89,7 @@ struct Ctx{
   }
 };
 static Ctx C;
+#include "capture.h"
 
 struct Buffer{ VkBuffer buf=VK_NULL_HANDLE; VkDeviceMemory mem=VK_NULL_HANDLE; VkDeviceSize size=0; };
 static Buffer makeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
@@ -120,7 +125,7 @@ static void submitWait(VkCommandBuffer cb){
   VK_CHECK(vkEndCommandBuffer(cb));
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount=1; si.pCommandBuffers=&cb;
-  VK_CHECK(vkQueueSubmit(C.queue,1,&si,VK_NULL_HANDLE));
+  capture::submit(C.queue,si);
   VK_CHECK(vkQueueWaitIdle(C.queue));
   vkFreeCommandBuffers(C.dev,C.pool,1,&cb);
 }
@@ -174,7 +179,9 @@ static void freeImage(Image&im){
 static VkShaderModule shader(const uint32_t*code,size_t words){
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
   ci.codeSize=words*4; ci.pCode=code;
-  VkShaderModule m; VK_CHECK(vkCreateShaderModule(C.dev,&ci,nullptr,&m)); return m;
+  VkShaderModule m; VK_CHECK(vkCreateShaderModule(C.dev,&ci,nullptr,&m));
+  capture::recordShader(code,words);
+  return m;
 }
 static VkFormat parseFormat(const std::string&s){
   if(s=="rgba8") return VK_FORMAT_R8G8B8A8_UNORM;
@@ -191,6 +198,7 @@ static VkSampleCountFlagBits sampleCount(uint32_t n){
 struct Result{
   std::string test, config;
   double value=0; std::string unit; double ms=0; double work=0;
+  uint32_t workloadSubmit=capture::submits-1;
 };
 static std::vector<Result> results;
 
@@ -487,9 +495,14 @@ static void benchTriangle(uint32_t triCount,uint32_t triSizePx,const std::string
 
 // ---- Pixel fill rate -----------------------------------------------------
 // Fullscreen triangle overdrawn `layers` times, trivial FS.
+namespace p1{ static std::vector<uint8_t> readColor(Target&,uint32_t); }
+static uint32_t pixelChecksum;
+
 static void benchPixel(uint32_t w,uint32_t h,uint32_t layers,VkFormat fmt,
                        uint32_t msaa,bool depth,bool blend,const std::string&fmtName){
-  Target target(w,h,fmt,msaa,depth);
+  // The original blend trace starts with DONT_CARE. For a reproducible
+  // readback, clear the destination to zero only on the verification path.
+  Target target(w,h,fmt,msaa,depth,1,O.verifyGraphics && blend,O.verifyGraphics);
   VkShaderModule vs=shader(kQuadVert,sizeof(kQuadVert)/4);
   VkShaderModule fs=shader(kConstFrag,sizeof(kConstFrag)/4);
   PipeCfg cfg; cfg.vs=vs; cfg.fs=fs; cfg.blend=blend; cfg.depthTest=depth;
@@ -510,6 +523,22 @@ static void benchPixel(uint32_t w,uint32_t h,uint32_t layers,VkFormat fmt,
   snprintf(buf,sizeof(buf),"%ux%u layers=%u format=%s msaa=%u depth=%s blend=%s draws=%u",
            w,h,layers,fmtName.c_str(),msaa,depth?"on":"off",blend?"on":"off",draws);
   results.push_back({"pixel",buf,gpix,"Gpix/s",msPer,pixels});
+  if(O.verifyGraphics){
+    auto pixels=p1::readColor(target,0);
+    double weight=blend?1.0-std::pow(0.5,double(draws)*layers):1.0;
+    for(size_t i=0;i<pixels.size();i++){
+      unsigned channel=i%4;
+      double expected=255.0*pc[channel]*(channel==3?1.0:weight);
+      // Allow for per-layer UNORM rounding and blending precision.
+      if(std::abs(pixels[i]-expected)>(blend?2.0:1.0)){
+        fprintf(stderr,"pixel verification failed at pixel %zu channel %u: %u, expected %.2f\n",
+                i/4,channel,unsigned(pixels[i]),expected);
+        exit(1);
+      }
+    }
+    pixelChecksum=capture::checksum(pixels.data(),pixels.size());
+    printf("verified pixel image, checksum %08x\n",pixelChecksum);
+  }
   if(O.fixedPasses) printf("trace pixel %s\n",buf);
   else printf("pixel     %-64s %10.2f Gpix/s  (%.3f ms/pass)\n",buf,gpix,msPer);
   freePipeline(P); vkDestroyShaderModule(C.dev,vs,nullptr); vkDestroyShaderModule(C.dev,fs,nullptr);
@@ -660,9 +689,16 @@ int main(int argc,char**argv){
     std::string v,flag=argv[i];
     flag=flag.substr(0,flag.find('='));
     if(flag!="--test" && flag!="--device" && flag!="--op" && flag!="--verify" &&
-       flag!="--wave-size" && flag!="--json" && flag!="--offsets") presetOverride=flag;
+       flag!="--wave-size" && flag!="--json" && flag!="--case-id" && flag!="--offsets") presetOverride=flag;
     if(argVal(argc,argv,i,"--test",v)) O.test=v;
     else if(argVal(argc,argv,i,"--json",v)) O.json=v;
+    else if(argVal(argc,argv,i,"--case-id",v)){
+      if(v.empty() || v.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+                        !=std::string::npos){
+        fprintf(stderr,"--case-id expects letters, digits, dot, underscore or hyphen\n"); return 1;
+      }
+      O.caseId=v;
+    }
     else if(argVal(argc,argv,i,"--device",v)) O.device=atoi(v.c_str());
     else if(argVal(argc,argv,i,"--repeats",v)) O.repeats=atoi(v.c_str());
     else if(argVal(argc,argv,i,"--target-ms",v)) O.targetMs=atof(v.c_str());
@@ -733,6 +769,7 @@ int main(int argc,char**argv){
   bool doP5=O.test=="p5";
   bool doP6=O.test=="p6";
   bool preset=doP1 || doP2 || doP3 || doP4 || doP5 || doP6;
+  if(preset && O.caseId.empty()) O.caseId=baseline::opt.op;
   if(preset && !presetOverride.empty()){
     fprintf(stderr,"P1/P2/P3/P4/P5/P6 use fixed presets, remove %s\n",presetOverride.c_str()); return 1;
   }
@@ -752,11 +789,21 @@ int main(int argc,char**argv){
   bool doBaseline=baseline::isTest() || preset;
   bool rate=O.test=="all" || O.test=="triangle" || O.test=="pixel" || O.test=="texel";
   if(!rate && !doOverlap && !doBaseline){ fprintf(stderr,"unknown --test\n"); return 1; }
+  if(rate && ((O.topology!="list" && O.topology!="strip") ||
+              (O.filter!="nearest" && O.filter!="linear"))){
+    fprintf(stderr,"expected --topology list|strip and --filter nearest|linear\n"); return 1;
+  }
   if(O.fixedPasses && (!rate || !O.layers || O.fixedPasses>UINT32_MAX/O.layers)){
     fprintf(stderr,"--fixed-passes requires a rate test and a valid layer count\n"); return 1;
   }
   if(!doBaseline && !baseline::opt.options.empty()){
-    fprintf(stderr,"this option requires a baseline test\n"); return 1;
+    const bool canVerify=(doOverlap && O.overlapMode!="clock") ||
+      (O.test=="pixel" && !O.sweep && O.fixedPasses && O.format=="rgba8" && O.width && O.height);
+    if(!canVerify || baseline::opt.options!=std::vector<std::string>{"--verify"}){
+      fprintf(stderr,"expected baseline options, or --verify on trace/serial overlap or fixed RGBA8 pixel --no-sweep\n");
+      return 1;
+    }
+    O.verifyGraphics=true;
   }
   if(doBaseline && !preset && !baseline::validate()) return 1;
   bool sampleClock=doOverlap && O.overlapMode=="clock";
@@ -773,10 +820,8 @@ int main(int argc,char**argv){
   if(doP6) app.apiVersion=p6::api();
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   ici.pApplicationInfo=&app;
-  const char* featuresExt=VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
-  if(sampleClock){
-    ici.enabledExtensionCount=1; ici.ppEnabledExtensionNames=&featuresExt;
-  }
+  const bool manifest=doBaseline || !O.json.empty();
+  capture::configureInstance(ici,sampleClock,manifest);
   VK_CHECK(vkCreateInstance(&ici,nullptr,&C.inst));
   uint32_t ndev=0; VK_CHECK(vkEnumeratePhysicalDevices(C.inst,&ndev,nullptr));
   if(ndev==0){ fprintf(stderr,"no Vulkan physical device\n"); return 1; }
@@ -876,6 +921,7 @@ int main(int argc,char**argv){
     return 77;
   }
   VK_CHECK(vkCreateDevice(C.phys,&dci,nullptr,&C.dev));
+  if(manifest) capture::recordDevice(app.apiVersion,dci);
   vkGetDeviceQueue(C.dev,C.qfam,0,&C.queue);
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
   pci.queueFamilyIndex=C.qfam; pci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -926,14 +972,22 @@ int main(int argc,char**argv){
 
   if(!O.json.empty()){
     std::ofstream f(O.json);
-    f<<"{\n  \"device\": \""<<C.props.deviceName<<"\",\n";
-    if(O.fixedPasses) f<<"  \"mode\": \"trace\", \"fixed_passes\": "<<O.fixedPasses<<",\n";
+    f<<"{";
+    capture::write(f);
+    if(O.fixedPasses){
+      f<<",\n  \"test\": "<<capture::quote(O.test)<<", \"mode\": \"trace\", \"fixed_passes\": "<<O.fixedPasses;
+      if(O.verifyGraphics) f<<", \"image_checksum\": "<<pixelChecksum;
+      f<<", \"verified\": "<<(O.verifyGraphics?"true":"null");
+      if(results.size()==1)
+        f<<", \"workload_submit\": "<<results.front().workloadSubmit<<", \"workload_submits\": 1";
+    }
+    f<<",\n";
     f<<"  \"results\": [\n";
     for(size_t i=0;i<results.size();i++){
       auto&r=results[i];
-      f<<"    {\"test\": \""<<r.test<<"\", \"config\": \""<<r.config<<"\"";
+      f<<"    {\"test\": "<<capture::quote(r.test)<<", \"config\": "<<capture::quote(r.config);
       if(O.fixedPasses)
-        f<<", \"draw_calls\": "<<O.fixedPasses*(r.test=="pixel"?O.layers:1);
+        f<<", \"workload_submit\": "<<r.workloadSubmit<<", \"draw_calls\": "<<O.fixedPasses*(r.test=="pixel"?O.layers:1);
       else
         f<<", \"value\": "<<r.value<<", \"unit\": \""<<r.unit<<"\", \"ms_per_pass\": "<<r.ms;
       f<<", \"work_per_pass\": "<<uint64_t(r.work)<<"}"<<(i+1<results.size()?",":"")<<"\n";

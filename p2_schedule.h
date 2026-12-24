@@ -13,7 +13,7 @@ static void submit(VkQueue queue,VkCommandBuffer cb,VkFence fence=VK_NULL_HANDLE
   VkPipelineStageFlags stage=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
   if(signal){ info.signalSemaphoreCount=1; info.pSignalSemaphores=&signal; }
   if(wait){ info.waitSemaphoreCount=1; info.pWaitSemaphores=&wait; info.pWaitDstStageMask=&stage; }
-  VK_CHECK(vkQueueSubmit(queue,1,&info,fence));
+  capture::submit(queue,info,fence);
 }
 
 static Buffer staging(const void* data,size_t bytes){

@@ -53,7 +53,7 @@ constexpr uint32_t capacity=8192, stride=256+capacity*16, traceBytes=3*stride;
 constexpr uint32_t outputBytes=256*256*16;
 
 struct Frame{
-  Target target{256,256,VK_FORMAT_R8G8B8A8_UNORM,1,false};
+  Target target{256,256,VK_FORMAT_R8G8B8A8_UNORM,1,false,1,false,O.verifyGraphics};
   Buffer storage;
   VkDescriptorSet set{};
   ~Frame(){ freeBuffer(storage); }
@@ -72,6 +72,7 @@ struct Workload{
     // The simulator shaders need only the CS output (binding 3).
     uint32_t first=sample?0:3;
     VkBufferUsageFlags usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if(O.verifyGraphics) usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if(sample){
       usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
       readback=makeBuffer(O.frames*traceBytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -147,14 +148,14 @@ struct Workload{
                          0,1,&barrier,0,nullptr,0,nullptr);
   }
 
-  void copyCounters(VkCommandBuffer last){
+  void copyStorage(VkCommandBuffer last,VkDeviceSize bytes){
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
     barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
     vkCmdPipelineBarrier(last,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0,1,&barrier,0,nullptr,0,nullptr);
     for(uint32_t i=0;i<O.frames;i++){
-      VkBufferCopy region{0,i*traceBytes,traceBytes};
+      VkBufferCopy region{0,i*bytes,bytes};
       vkCmdCopyBuffer(last,frames[i].storage.buf,readback.buf,1,&region);
     }
     barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -169,21 +170,59 @@ struct Workload{
     std::vector<VkCommandBuffer> cmds(O.frames);
     for(uint32_t i=0;i<O.frames;i++){
       auto cb=cmds[i]=beginCmd();
-      if(readback.buf && i==0) resetCounters(cb);
+      if(O.overlapMode=="clock" && i==0) resetCounters(cb);
       if(i && serial)
         vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              0,0,nullptr,0,nullptr,0,nullptr);
       record(cb,frames[i]);
-      if(readback.buf && i+1==O.frames) copyCounters(cb);
+      if(O.overlapMode=="clock" && i+1==O.frames) copyStorage(cb,traceBytes);
       VK_CHECK(vkEndCommandBuffer(cb));
     }
     for(auto cb:cmds){
       VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
       info.commandBufferCount=1; info.pCommandBuffers=&cb;
-      VK_CHECK(vkQueueSubmit(C.queue,1,&info,VK_NULL_HANDLE));
+      capture::submit(C.queue,info);
     }
     VK_CHECK(vkQueueWaitIdle(C.queue));
     vkFreeCommandBuffers(C.dev,C.pool,O.frames,cmds.data());
+  }
+
+  // All frames use the same inputs. Compare full outputs within this batch,
+  // without assuming identical floating-point results on other devices.
+  bool verify(uint32_t& imageHash,uint32_t& computeHash){
+    auto image=p1::readColor(frames[0].target,0);
+    if(std::equal(image.begin()+4,image.end(),image.begin())){
+      fprintf(stderr,"overlap frame 0 has a uniform RGBA8 image\n");
+      return false;
+    }
+    imageHash=capture::checksum(image.data(),image.size());
+    for(uint32_t i=1;i<O.frames;i++){
+      if(p1::readColor(frames[i].target,0)!=image){
+        fprintf(stderr,"overlap frame %u RGBA8 image differs from frame 0\n",i);
+        return false;
+      }
+    }
+
+    // Trace/serial storage starts with the CS output, without clock counters.
+    readback=makeBuffer(O.frames*outputBytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    auto cb=beginCmd();
+    copyStorage(cb,outputBytes);
+    submitWait(cb);
+    void* mapped;
+    VK_CHECK(vkMapMemory(C.dev,readback.mem,0,readback.size,0,&mapped));
+    auto* first=static_cast<const float*>(mapped);
+    constexpr size_t count=outputBytes/sizeof(float);
+    bool ok=std::all_of(first,first+count,[](float v){return std::isfinite(v) && v>=0 && v<=1;}) &&
+            !std::equal(first+4,first+count,first);
+    if(!ok) fprintf(stderr,"overlap frame 0 has invalid or uniform CS output\n");
+    computeHash=capture::checksum(first,outputBytes);
+    for(uint32_t i=1;ok && i<O.frames;i++){
+      ok=!memcmp(first,first+i*count,outputBytes);
+      if(!ok) fprintf(stderr,"overlap frame %u CS output differs from frame 0\n",i);
+    }
+    vkUnmapMemory(C.dev,readback.mem);
+    return ok;
   }
 };
 
@@ -286,8 +325,9 @@ static bool report(const Results& results){
   std::ofstream file;
   if(!O.json.empty()){
     file.open(O.json);
-    file<<"{\n  \"device\": \""<<C.props.deviceName<<"\", \"queue_family\": "<<C.qfam
-        <<", \"frames\": "<<O.frames<<", \"repeats\": "<<O.repeats
+    file<<"{";
+    capture::write(file);
+    file<<",\n  \"test\": \"overlap\", \"mode\": \"clock\", \"frames\": "<<O.frames<<", \"repeats\": "<<O.repeats
         <<", \"iterations\": "<<O.iterations<<", \"cs_order\": \""<<O.csOrder
         <<"\",\n  \"serialized_control_passed\": true, \"results\": [\n";
   }
@@ -332,13 +372,23 @@ static bool run(){
   Workload work;
   if(O.overlapMode!="clock"){
     work.submit(O.overlapMode=="serial");
+    uint32_t imageHash=0,computeHash=0;
+    if(O.verifyGraphics){
+      if(!work.verify(imageHash,computeHash)) return false;
+      printf("Verified all frames. RGBA8 checksum %u, CS checksum %u.\n",imageHash,computeHash);
+    }
     printf("Capture complete. Submit i = frame i. Inspect VS/PS/CS overlap in the simulator.\n");
     if(!O.json.empty()){
       std::ofstream file(O.json);
-      file<<"{\n  \"test\": \"overlap\", \"mode\": \""<<O.overlapMode
-          <<"\", \"frames\": "<<O.frames<<", \"queue_family\": "<<C.qfam
+      file<<"{";
+      capture::write(file);
+      file<<",\n  \"test\": \"overlap\", \"mode\": \""<<O.overlapMode
+          <<"\", \"frames\": "<<O.frames<<", \"workload_submit\": 0, \"workload_submits\": "<<O.frames
           <<", \"iterations\": "<<O.iterations<<", \"cs_order\": \""<<O.csOrder
-          <<"\",\n  \"submits_per_frame\": 1, \"draw_vertices\": 24576, \"dispatch_groups\": 1024, "
+          <<"\",\n  \"verified\": "<<(O.verifyGraphics?"true":"null");
+      if(O.verifyGraphics)
+        file<<", \"image_checksum\": "<<imageHash<<", \"compute_checksum\": "<<computeHash;
+      file<<",\n  \"submits_per_frame\": 1, \"draw_vertices\": 24576, \"dispatch_groups\": 1024, "
           <<"\"local_size_x\": 64, \"results\": []\n}\n";
       file.close();
       if(!file){ fprintf(stderr,"cannot write %s\n",O.json.c_str()); return false; }

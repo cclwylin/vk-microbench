@@ -3,71 +3,181 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 import shlex
 import subprocess
 import sys
 
+if __package__:
+    from .captures import check_manifest, unique_keys
+else:
+    from captures import check_manifest, unique_keys
 
-def main(suite, first, last, description):
-    parser = argparse.ArgumentParser(description=description)
+
+# One small representative per selected topic, in catalog order.
+SMOKE = {int(name[:2]): name for name in (
+    "01-after-trace", "06-fma-16-c1", "08-chase-4k", "09-copy-r1", "10-base-1",
+    "14-half", "19-ssbo-group",
+    "32-read-vs", "39-clear-single-1x-store",
+    "44-draw-generated", "46-shuffle-1",
+    "58-vs-d1-event", "64-lane-discard",
+    "78-64-halve", "85-16-instance",
+    "89-512tris", "95-query",
+)}
+
+
+def timeout_seconds(value):
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("must be a positive finite number of seconds")
+    return seconds
+
+
+def add_options(parser, suite, first, last):
     parser.add_argument("--bin", default="./build/vk-microbench")
-    parser.add_argument("--out", type=Path, default=Path("captures-" + suite))
+    default_out = "captures" if suite == "p0" else "captures-" + suite
+    parser.add_argument("--out", type=Path, default=Path(default_out))
     parser.add_argument("--id", type=int, choices=range(first, last+1), action="append",
-                        help="repeat to select multiple topics")
-    if suite == "p3":
-        parser.add_argument("--offsets-dir", type=Path,
-                            help="read per-case byte offsets from NAME.txt for topics 50 and 51")
-    if suite == "p1":
-        parser.add_argument("--wave-size", type=int, choices=(4, 8, 16, 32, 64), default=32,
-                            help="logical lane group for divergence and atomic presets")
+                        help="repeat to select multiple topics, overriding the default smoke topics")
+    parser.add_argument("--profile", choices=("smoke", "trace", "full"), default="full",
+                        help="small subset, first case per topic, or all cases (default)")
+    parser.add_argument("--timeout", type=timeout_seconds, metavar="SECONDS",
+                        help="time limit per executed case (default: unlimited)")
+    parser.add_argument("--strict-validation", action="store_true",
+                        help="also fail on validation layer warnings (enable the layer separately)")
     parser.add_argument("--device", type=int)
     parser.add_argument("--run", action="store_true", help="execute instead of listing commands")
-    parser.add_argument("--verify", action="store_true", help="check outputs after each workload")
+    parser.add_argument("--verify", action="store_true", help="check outputs where supported")
     parser.add_argument("--require-all", action="store_true", help="treat unsupported cases as failures")
-    opts = parser.parse_args()
-    names = subprocess.check_output([opts.bin, "--list-" + suite], text=True).splitlines()
-    if not names or len(names) != len(set(names)):
-        parser.error(f"missing or duplicate {suite} names")
-    if opts.run:
-        opts.out.mkdir(parents=True, exist_ok=True)
-    skipped = []
-    passed = 0
-    for name in names:
+
+
+def selected_cases(opts, cases):
+    smoke = opts.profile == "smoke"
+    topics = opts.id or (SMOKE if smoke else None)
+    selected = set()
+    for name, flags, can_verify in cases:
         topic = int(name[:2])
-        if opts.id and topic not in opts.id:
+        if topics and topic not in topics:
             continue
+        if smoke and name != SMOKE.get(topic, name):
+            continue
+        if opts.profile != "full" and topic in selected:
+            continue
+        selected.add(topic)
+        yield name, flags, can_verify
+
+
+def validation_failed(output, strict):
+    for line in output.lower().splitlines():
+        if any(tag in line for tag in ("validation error", "vuid-", "sync-hazard", "[error")):
+            return True
+        # The loader logs VK_INSTANCE_LAYERS activation as a warning.
+        if strict and "warning" in line and "[loader message]" not in line:
+            if "validation" in line or "[warning" in line or "performance warning" in line:
+                return True
+    return False
+
+
+def execute(suite, opts, name, cmd, path, verify):
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, errors="replace", timeout=opts.timeout)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"{name} timed out after {opts.timeout:g} seconds")
+    except (OSError, OverflowError) as exc:
+        raise SystemExit(f"{name} failed: {exc}")
+
+    if validation_failed(proc.stdout, opts.strict_validation):
+        raise SystemExit(f"{name} validation failed\n{proc.stdout}")
+    if proc.returncode == 77:
+        print(proc.stdout, file=sys.stderr)
+        return False
+    if proc.returncode:
+        raise SystemExit(f"{name} failed (exit {proc.returncode})\n{proc.stdout}")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+        check_manifest(path, record)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"{name} invalid manifest: {exc}")
+    if not isinstance(record, dict) or record.get("case_id") != name:
+        raise SystemExit(f"{name} invalid manifest: expected matching case_id")
+    if verify and record.get("verified") is not True:
+        raise SystemExit(f"{name} did not verify its output")
+    test = cmd[cmd.index("--test") + 1]
+    mode = cmd[cmd.index("--overlap-mode") + 1] if test == "overlap" else "trace"
+    rows = record.get("results")
+    if (record.get("test") != test or record.get("mode") != mode or "verified" not in record
+            or record["verified"] is not (True if verify else None)
+            or any(type(record.get(key)) is not int
+                   for key in ("workload_submit", "workload_submits", "submit_count"))
+            or (suite != "p0" and (record.get("op") != name or record.get("topic") != int(name[:2])))
+            or (test != "pixel" and rows != [])
+            or (test == "pixel" and (not rows or len(rows) != 1 or rows[0].get("test") != "pixel"))):
+        raise SystemExit(f"{name} invalid manifest")
+    return True
+
+
+def run_cases(suite, opts, cases):
+    if opts.run:
+        try:
+            opts.out.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SystemExit(f"cannot create output directory: {exc}")
+    skipped = passed = 0
+    for name, flags, can_verify in selected_cases(opts, cases):
+        topic = int(name[:2])
         path = opts.out / (name + ".json")
-        cmd = [opts.bin, "--test", suite, "--op", name, "--json", str(path)]
+        cmd = [opts.bin, *flags, "--json", str(path)]
         if suite == "p3" and topic in (50, 51) and opts.offsets_dir is not None:
             cmd += ["--offsets", str(opts.offsets_dir / (name + ".txt"))]
         if topic in (14, 19):
             cmd += ["--wave-size", str(opts.wave_size)]
         if opts.device is not None:
             cmd += ["--device", str(opts.device)]
-        if opts.verify:
+        verify = can_verify and opts.verify
+        if verify:
             cmd.append("--verify")
+        cmd += ["--case-id", name]
         print(shlex.join(cmd), flush=True)
         if not opts.run:
             continue
-        if path.exists():
-            parser.error(f"{path} already exists, use a fresh --out directory")
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if any(tag in proc.stdout for tag in ("Validation Error", "VUID-", "SYNC-HAZARD")):
-            raise SystemExit(f"{name} validation failed\n{proc.stdout}")
-        if proc.returncode == 77:
-            print(proc.stdout, file=sys.stderr)
-            skipped.append(name)
-            continue
-        if proc.returncode != 0:
-            raise SystemExit(f"{name} failed\n{proc.stdout}")
-        record = json.loads(path.read_text(encoding="utf-8"))
-        if (record["test"] != suite or record["results"] != [] or record["op"] != name
-                or record["topic"] != topic or record["mode"] != "trace"
-                or record["verified"] is not (True if opts.verify else None)):
-            raise SystemExit(f"{name} invalid manifest")
-        passed += 1
+        if path.exists() or path.is_symlink():
+            raise SystemExit(f"{path} already exists, use a fresh --out directory")
+        success = False
+        try:
+            success = execute(suite, opts, name, cmd, path, verify)
+        finally:
+            if not success:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    print(f"cannot remove incomplete manifest: {exc}", file=sys.stderr)
+        if success:
+            passed += 1
+        else:
+            skipped += 1
     if opts.run:
-        print(f"{suite.upper()} passed {passed}, skipped {len(skipped)}", file=sys.stderr)
+        print(f"{suite.upper()} passed {passed}, skipped {skipped}", file=sys.stderr)
         if not passed or (skipped and opts.require_all):
             raise SystemExit(1)
+
+
+def main(suite, first, last, description):
+    parser = argparse.ArgumentParser(description=description)
+    add_options(parser, suite, first, last)
+    if suite == "p3":
+        parser.add_argument("--offsets-dir", type=Path,
+                            help="read per-case byte offsets from NAME.txt for topics 50 and 51")
+    if suite == "p1":
+        parser.add_argument("--wave-size", type=int, choices=(4, 8, 16, 32, 64), default=32,
+                            help="logical lane group for divergence and atomic presets")
+    opts = parser.parse_args()
+    try:
+        names = subprocess.check_output([opts.bin, "--list-" + suite], text=True).splitlines()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        parser.error(f"cannot list {suite} cases: {exc}")
+    if (not names or len(names) != len(set(names)) or
+            any(not name[:2].isdecimal() or not first <= int(name[:2]) <= last for name in names)):
+        parser.error(f"missing, invalid or duplicate {suite} names")
+    run_cases(suite, opts, ((name, ["--test", suite, "--op", name], True) for name in names))

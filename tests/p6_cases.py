@@ -104,7 +104,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not any(tag in trace.stdout for tag in ("Validation Error", "VUID-", "SYNC-HAZARD")), (
             name, trace.stdout)
         reference = json.loads((out / (name + ".json")).read_text())
-        assert json.loads(result.read_text()) == dict(reference, verified=None)
+        capture = json.loads(result.read_text())
+        end = capture["workload_submit"] + capture["workload_submits"]
+        assert reference["submit_count"] > end  # verification readback
+        assert capture == dict(reference, verified=None, submit_count=end)
         result.unlink()
     for args in (["00-unknown"], ["89-8192tris", "--frames", "2"]):
         assert subprocess.run(cmd + args).returncode == 1 and not result.exists()

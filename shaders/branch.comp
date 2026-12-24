@@ -6,9 +6,13 @@ layout(set=0,binding=0,std430) writeonly buffer Out {uint outval[];};
 void main(){
   uint id=gl_GlobalInvocationID.x;
   uint lane=id%wave;
+#ifdef PREFIX
+  bool choose=lane<pattern;
+#else
   bool choose=pattern==0u ? (id/wave)%2u==0u :
               pattern==1u ? lane<wave/2u :
               pattern==2u ? (lane&1u)==0u : ((id*2654435761u)^(id*780291637u))<0x80000000u;
+#endif
   uint v=id;
   if(choose){
     for(uint i=0u;i<64u;i++) v=v*1664525u+1013904223u;

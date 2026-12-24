@@ -105,7 +105,10 @@ with tempfile.TemporaryDirectory() as tmp:
     result = out / "trace.json"
     cmd = [exe, "--test", "p4", "--json", str(result), "--op"]
     subprocess.run(cmd + ["60-cb4-submit1"], check=True)
-    assert json.loads(result.read_text()) == dict(data["60-cb4-submit1"], verified=None)
+    capture = json.loads(result.read_text())
+    end = capture["workload_submit"] + capture["workload_submits"]
+    assert data["60-cb4-submit1"]["submit_count"] > end  # verification readback
+    assert capture == dict(data["60-cb4-submit1"], verified=None, submit_count=end)
     result.unlink()
     for args in (["00-unknown"], ["57-balanced-free", "--frames", "2"]):
         assert subprocess.run(cmd + args).returncode == 1 and not result.exists()

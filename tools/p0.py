@@ -3,14 +3,10 @@
 
 import argparse
 import itertools
-import json
-from pathlib import Path
-import shlex
-import subprocess
 
 
 def cases(max_kib=16384):
-    """Yield stable names, CLI arguments and whether CPU verification is supported."""
+    """Yield stable names, CLI arguments and whether readback verification is supported."""
     def case(name, test, verify=False, **options):
         args = ["--test", test]
         for key, value in options.items():
@@ -20,12 +16,12 @@ def cases(max_kib=16384):
         return name, args, verify
 
     for order, mode in itertools.product(("after", "before"), ("trace", "serial")):
-        yield case(f"01-{order}-{mode}", "overlap", frames=4, iterations=32,
+        yield case(f"01-{order}-{mode}", "overlap", True, frames=4, iterations=32,
                    cs_order=order, overlap_mode=mode)
     # The 4-frame, 32-iteration center point is already in 01.
     for (frames, iters), mode in itertools.product(((2, 32), (8, 32), (4, 8), (4, 128)),
                                                     ("trace", "serial")):
-        yield case(f"02-f{frames}-i{iters}-{mode}", "overlap", frames=frames,
+        yield case(f"02-f{frames}-i{iters}-{mode}", "overlap", True, frames=frames,
                    iterations=iters, cs_order="after", overlap_mode=mode)
 
     for op in ("empty", "draw-zero", "draw-min", "dispatch-zero", "dispatch-min"):
@@ -55,40 +51,26 @@ def cases(max_kib=16384):
     for layers in (1, 4, 16):
         for variant, flags in (("base", {}), ("depth", {"depth": "on"}),
                                ("blend", {"blend": "on"}), ("msaa", {"msaa": 4})):
-            yield case(f"10-{variant}-{layers}", "pixel", no_sweep=True, fixed_passes=1,
+            yield case(f"10-{variant}-{layers}", "pixel", True, no_sweep=True, fixed_passes=1,
                        width=256, height=256, layers=layers, **flags)
 
 
 def main():
+    if __package__:
+        from .presets import add_options, run_cases
+    else:
+        from presets import add_options, run_cases
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", default="./build/vk-microbench")
-    parser.add_argument("--out", type=Path, default=Path("captures"))
-    parser.add_argument("--id", type=int, choices=range(1, 11), action="append",
-                        help="plan ID 1 to 10, repeat to select several")
-    parser.add_argument("--max-kib", type=int, default=16384,
-                        help="08 upper working set and 09 buffer size, power of two")
-    parser.add_argument("--run", action="store_true", help="execute instead of printing")
-    parser.add_argument("--verify", action="store_true", help="add compute readback where applicable")
+    add_options(parser, "p0", 1, 10)
+    parser.add_argument("--max-kib", type=int,
+                        help="08 ceiling and 09 size, power of two (default: 4 smoke, 16384 otherwise)")
     args = parser.parse_args()
+    if args.max_kib is None:
+        args.max_kib = 4 if args.profile == "smoke" else 16384
     if not 4 <= args.max_kib <= 131072 or args.max_kib & (args.max_kib - 1):
         parser.error("--max-kib must be a power of two from 4 to 131072")
-    if args.run:
-        args.out.mkdir(parents=True, exist_ok=True)
-    for name, flags, can_verify in cases(args.max_kib):
-        if args.id and int(name[:2]) not in args.id:
-            continue
-        path = args.out / (name + ".json")
-        cmd = [args.bin, *flags, "--json", str(path)]
-        if can_verify and args.verify:
-            cmd.append("--verify")
-        print(shlex.join(cmd), flush=True)
-        if args.run:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            if proc.returncode or any(tag in proc.stdout for tag in ("Validation Error", "VUID-", "SYNC-HAZARD")):
-                raise SystemExit(f"{name} failed\n{proc.stdout}")
-            record = json.loads(path.read_text(encoding="utf-8"))
-            if can_verify and args.verify and record.get("verified") is not True:
-                raise SystemExit(f"{name} did not verify its output")
+    run_cases("p0", args, cases(args.max_kib))
 
 
 if __name__ == "__main__":

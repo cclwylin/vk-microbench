@@ -117,7 +117,7 @@ static const char* configure(VkDeviceCreateInfo& dci,VkPhysicalDeviceFeatures&){
 static bool runRt(Manifest& m);
 static bool run(){
   Manifest m;
-  m.field("topic",test.id); m.field("queue_family",C.qfam);
+  m.field("topic",test.id);
   if(!runRt(m)) return baseline::fail("P6 workload or output check failed");
   return m.write();
 }

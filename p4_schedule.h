@@ -167,7 +167,7 @@ struct FrameBatch{
     for(uint32_t i=0;i<submits;i++){
       VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
       info.commandBufferCount=perSubmit; info.pCommandBuffers=commands.data()+perSubmit*i;
-      VK_CHECK(vkQueueSubmit(C.queue,1,&info,VK_NULL_HANDLE));
+      capture::submit(C.queue,info);
     }
     VK_CHECK(vkQueueWaitIdle(C.queue));
     vkFreeCommandBuffers(C.dev,C.pool,buffers,commands.data());

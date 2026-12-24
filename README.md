@@ -1,6 +1,6 @@
 # vk-microbench
 
-Offscreen Vulkan micro-benchmarks. Most workloads use Vulkan 1.0. Selected P1, P3, P4 and P5 cases require newer device features. The default sweep measures three rates:
+Offscreen Vulkan micro-benchmarks. Most workloads use Vulkan 1.0. Selected P1, P3, P4 and P5 cases require newer device features. P6 requires ray tracing support. The default sweep measures three rates:
 
 - **triangle rate** (Mtri/s): tiny triangles on a grid, trivial shaders,
   no depth/blend. Sweep: topology `list` (3 verts/tri) vs `strip`
@@ -50,6 +50,45 @@ The P0–P6 catalogs contain **707 fixed cases across 96 topics**. For
 multi-frame captures, start with [P4 topic 57](#p4-simulator-workloads)
 and compare each 32-frame batch against its serialized control.
 
+### Choosing a capture
+
+All seven runners accept the same profiles. Counts below are totals across
+the runners before device-specific skips, using their default sizes.
+
+| Profile | Cases | Selection |
+|---|---:|---|
+| `smoke` | 17 | Five P0 checks with 4 KiB memory buffers and two cases per subsequent suite |
+| `trace` | 96 | First configuration of each topic, in catalog order |
+| `full` (default) | 707 | All fixed configurations, including the 16 MiB P0 memory endpoint |
+
+```sh
+# Check outputs on an executing ICD. Enable the validation layer separately.
+export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+for suite in 0 1 2 3 4 5 6; do
+  python3 tools/p$suite.py --profile smoke --run --verify --timeout 90 \
+    --strict-validation --out smoke || break
+done
+python3 tools/captures.py smoke > smoke.csv
+```
+
+Use a fresh directory per batch. A runner leaves existing manifests intact,
+stops on a failed case and removes its incomplete output. `--timeout` limits
+each child process in seconds, including startup and verification. There is
+no limit by default. It cannot cancel work already queued on a device.
+`--strict-validation` also rejects validation warnings. It does not activate
+the layer. Exit 77 from the binary indicates missing device support. A runner
+fails if all selected cases skip, or if any skip with `--require-all`.
+
+Repeat `--id` to override the profile's default topic list. Smoke selects
+its designated case or the first case of an additional topic. For example,
+`python3 tools/p0.py --profile smoke --id 8` prints one 4 KiB chase.
+For a clean capture, leave out `--verify` and disable validation layers.
+The profile name only selects cases. It does not change a workload's
+trace/serial mode, record Vulkan calls or measure cycles.
+
+### P0 workloads
+
 The [P0 plan](plan.md) has 10 topics. The runner prints **95 commands**
 by default. Add `--run` to execute each in a separate process and save a
 JSON manifest per case. Use a fresh output directory for each run.
@@ -64,7 +103,7 @@ python3 tools/p0.py --run --verify --out checks
 The runner uses `./build/vk-microbench` unless given `--bin PATH`. It requires
 Python 3.8+ and the full sweep needs support for 256 local invocations and
 4× MSAA. `--max-kib` sets both the pointer chase sweep ceiling and stream
-buffer size. The default is 16384 KiB. Lower this for quick smoke tests.
+buffer size. The default is 16384 KiB for full and trace, or 4 KiB for smoke.
 The runner neither starts a simulator nor records a GPU trace by itself.
 Capture the Vulkan calls with your usual tool. Cycle counts come from the
 simulator.
@@ -83,6 +122,23 @@ simulator.
 
 ### Recording and verification
 
+Every fixed case has the same capture metadata.
+
+| Field | Interpretation |
+|---|---|
+| `case_id` | Runner filename stem. Direct P1–P6 invocations default to the op. Use `--case-id NAME` for explicit IDs, including direct P0 runs. The index falls back to the filename stem for missing IDs. |
+| `device`, `device_uuid`, `driver_version` | Device name, 16-byte device UUID in hex (null if unavailable) and raw vendor-encoded Vulkan driver version |
+| `enabled_features`, `enabled_extensions`, `enabled_instance_extensions` | Feature bits and device/instance extensions requested at creation, excluding unused capabilities |
+| `spirv_hashes`, `spirv_hash_algorithm` | Sorted unique module fingerprints, including any modules used only for verification. FNV-1a 64 over little-endian SPIR-V bytes identifies drift. Check specialization parameters separately. |
+| `queue_family`, `submit_count` | Primary queue family and total successful queue submissions across queues, including setup and readback |
+| `workload_submit`, `workload_submits` | Zero-based first workload submit and length. For a multi-configuration rate sweep each result carries its own single-submit index. |
+
+For example, a verified pointer chase has upload 0, workload 1 and readback 2.
+The manifest gives `workload_submit=1`, `workload_submits=1` and
+`submit_count=3`. Without verification only the first two submits remain.
+Compare like-for-like captures with identical device, driver, feature,
+shader and workload settings.
+
 - `command`, `stage`, `fma`, and `memory` submit one workload without queries,
   warmup or automatic repeats. Their JSON includes the zero-based
   `workload_submit` index. An input upload, when needed, comes before it.
@@ -94,6 +150,16 @@ simulator.
   one draw except pixel, which has one draw per layer. JSON includes
   `draw_calls` and `work_per_pass` and omits measured rates and times.
   Without this flag the original timed sweep remains the default.
+- P0 pixel verification requires `--test pixel --no-sweep --fixed-passes N`
+  with RGBA8. It checks every resolved channel with a rounding tolerance
+  and saves `image_checksum`. Verification clears the blend destination to
+  zero for a defined reference. Clean captures keep the original load op.
+- P0 overlap verification compares every frame's RGBA8 image and CS buffer
+  to the first frame after the batch, rejects uniform outputs and checks CS
+  values are finite and in [0,1]. It stores `image_checksum` and
+  `compute_checksum` for frame 0. Both checksums use 32-bit FNV-1a over raw
+  bytes. Floating-point contraction and rounding can differ across drivers.
+  This is a within-batch sanity check. Use simulator issue data for overlap.
 - Command operations are `empty` (N empty primary buffers in one submit),
   `draw-zero`, `dispatch-zero`, `draw-min`, `dispatch-min`, `draw-split`,
   and `dispatch-split`. Zero-sized commands can disappear in a driver.
@@ -163,6 +229,30 @@ to finish determines each frame's completion. For 32 frames the summary
 retains the completion order and reports the 23 gaps from the fifth through
 the 28th completion, their mean and their median.
 
+### Index and compare batches
+
+```sh
+python3 tools/captures.py captures > index.csv
+python3 tools/captures.py captures --baseline previous > changes.csv
+python3 tools/captures.py captures --overlap overlap.csv \
+  --baseline previous --baseline-overlap previous-overlap.csv > comparison.csv
+```
+
+Keep one case per JSON file directly in each directory. Use zero-based frame IDs and set simulator
+`run_id` to the manifest's `case_id`. A supplied `workload_submit` CSV column
+must agree with the manifest. Duplicate cases, unknown runs, invalid
+submit ranges and repeated frame/stage pairs fail the import. The index
+includes available checksums, working set sizes, lane counts and atomic
+fan-in. It counts pairs with both stages observed, reports how many overlapped and
+gives the maximum pair percentage. Missing issue data stays blank. Pair
+durations can cover the same cycles and are never summed.
+
+The comparison lists added, removed, changed and unchanged cases with
+`changed_fields`. All manifest fields participate. Provide both overlap CSVs
+to compare individual pairs and batch cycles. A current CSV alone annotates
+the new batch without comparing overlap. A change flags a difference for
+review and makes no claim about a performance regression.
+
 ### Tests
 
 ```sh
@@ -172,7 +262,13 @@ ctest --test-dir build --output-on-failure
 ```
 
 Device tests need an executing Vulkan implementation and Python 3.8+.
-Leave the option off for CPU-only interval and CSV tests. For synchronization
+Leave the option off for host-only interval, runner and CSV tests.
+Run `ctest --test-dir build -R capture-smoke --output-on-failure` for the
+short device check. CI uses Lavapipe with synchronization validation and
+checks `./regen_shaders.sh --check` against `shaders.sha256`. The checksum
+file tracks the generator, GLSL inputs and embedded headers together.
+Regeneration updates it. Review compiler-dependent binary changes before
+committing them. For synchronization
 checks enable `VK_LAYER_KHRONOS_validation` and set
 `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`.
 
@@ -220,6 +316,24 @@ Without readback it is null. Both modes leave `results` empty.
   with repeated `--id` flags or run individual presets with `--op`.
 - Inspect the generated ISA and simulator counters to confirm actual register
   use, branch execution, eviction and hardware instruction selection.
+
+### Optional lane and atomic sweeps
+
+```sh
+./build/vk-microbench --test p1 --op 14-prefix-7 --wave-size 32 \
+  --case-id 14-prefix-7-w32 --json 14-prefix-7-w32.json
+./build/vk-microbench --test p1 --op 19-ssbo-fan-8 --verify
+./build/vk-microbench --test p1 --op 19-shared-fan-8 --verify
+```
+
+For `14-prefix-N`, the first N lanes of each logical wave take the first
+branch. Sweep 0 through the chosen wave width, including both endpoints.
+The other lanes take a different 64-step arithmetic chain. Inspect ISA for
+predication and compiler simplification. Use distinct case IDs across widths.
+For `19-ssbo-fan-N` and `19-shared-fan-N`, N adjacent lanes share a counter.
+Choose 1, 2, 4, 8, 16, 32 or 64 independently of `--wave-size`. Each run
+issues 4096 × 32 atomic adds. These explicit ops stay outside `--list-p1`
+and the fixed 707-case matrix.
 
 ## P2 simulator workloads
 

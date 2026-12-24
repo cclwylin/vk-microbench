@@ -131,7 +131,7 @@ static bool schedule(Manifest& m);
 static bool graphics(Manifest& m);
 static bool run(){
   Manifest m;
-  m.field("topic",test.id); m.field("queue_family",C.qfam);
+  m.field("topic",test.id);
   m.field("workload_submits",test.id==41?4:1);
   bool ok=test.id==41 || test.id==42 || test.id==44?schedule(m):
           test.id==47 || test.id>=53?graphics(m):compute(m);

@@ -148,7 +148,10 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ("75-draw5-late", "84-256-offset16", "86-offset1-tight"):
         subprocess.run(cmd + [name], check=True, stdout=subprocess.DEVNULL)
         reference = json.loads((out / (name+".json")).read_text())
-        assert json.loads(result.read_text()) == dict(reference, verified=None)
+        capture = json.loads(result.read_text())
+        end = capture["workload_submit"] + capture["workload_submits"]
+        assert reference["submit_count"] > end  # verification readback
+        assert capture == dict(reference, verified=None, submit_count=end)
         result.unlink()
     for args in (["00-unknown"], ["73-ps-free", "--frames", "2"], ["77-uniform", "--wave-size", "8"]):
         assert subprocess.run(cmd + args).returncode == 1 and not result.exists()

@@ -13,6 +13,7 @@ struct Case{
   uint32_t a=0,b=0,c=0;
 };
 static Case selected;
+static uint32_t wave=32;
 
 // Keep the CLI, runner and application on one list of fixed workloads.
 static std::vector<Case> cases(){
@@ -37,7 +38,7 @@ static std::vector<Case> cases(){
   for(auto n:{0,1,2,4,8,16,32,33}) add(18,"stride"+to_string(n),n);
   for(auto shared:{0,1}){
     std::string prefix=shared?"shared-":"ssbo-";
-    add(19,prefix+"lane",1,shared); add(19,prefix+"wave",32,shared);
+    add(19,prefix+"lane",1,shared); add(19,prefix+"wave",wave,shared);
     add(19,prefix+"group",64,shared);
   }
   add(19,"ssbo-global",4096);
@@ -77,12 +78,28 @@ static std::vector<Case> cases(){
 }
 
 static bool select(){
-  for(const auto& c:cases()) if(c.name==baseline::opt.op) selected=c;
-  if(!selected.id) return baseline::fail("use --list-p1 to select a P1 --op");
-  return true;
+  const auto& op=baseline::opt.op;
+  for(const auto& c:cases()) if(c.name==op){selected=c; return true;}
+  // Extra sweeps are opt-in and do not expand the fixed preset catalog.
+  if(op.rfind("14-prefix-",0)==0){
+    for(uint32_t n=0;n<=wave;n++) if(op=="14-prefix-"+to_string(n)){
+      selected={14,op,n,0,1};
+      return true;
+    }
+    return baseline::fail("14-prefix-N requires 0 <= N <= --wave-size");
+  }
+  for(uint32_t shared:{0u,1u}){
+    std::string prefix=shared?"19-shared-fan-":"19-ssbo-fan-";
+    if(op.rfind(prefix,0)!=0) continue;
+    for(uint32_t n=1;n<=64;n*=2) if(op==prefix+to_string(n)){
+      selected={19,op,n,shared};
+      return true;
+    }
+    return baseline::fail("atomic fan-in must be a power of two from 1 to 64");
+  }
+  return baseline::fail("use --list-p1 to select a P1 --op");
 }
 
-static uint32_t wave=32;
 static bool half(){return selected.id==11 && selected.a==0;}
 
 struct Compute{
@@ -98,16 +115,18 @@ struct Compute{
       case 11: m.field("ops_per_lane",64); break;
       case 12: m.field("ops_per_lane",64); m.field("chains",b); break;
       case 13: m.field("live_vec4",a); m.field("shared_bytes",4*b); break;
-      case 14: m.field("logical_wave",wave); break;
+      case 14:
+        m.field("logical_wave",wave);
+        if(c) m.field("first_branch_lanes",a);
+        break;
       case 15: words=4096*a+b; m.field("stride_bytes",a*4); m.field("offset_bytes",b*4); break;
       case 16: x=128; outputWords=8192; words=a*8192; m.field("planes",a);
                m.field("loads_per_lane",256); break;
       case 17: words=4096/a*b*1024; m.field("lines_per_page",a); m.field("page_stride",b); break;
       case 18: m.field("stride_words",a); break;
       case 19:
-        if(a==32) test.a=wave;
         clear=!b;
-        m.field("fan_in",test.a); m.field("atomic_adds",4096*32); break;
+        m.field("fan_in",a); m.field("atomic_adds",4096*32); break;
       case 20: m.field("barriers",a); m.field("skew",b); break;
     }
     if(words){
@@ -133,7 +152,7 @@ struct Compute{
     switch(test.id){
       case 11: case 12: return half()?module(kHalf):module(kAlu);
       case 13: return module(kPressure);
-      case 14: return module(kBranch);
+      case 14: return test.c?module(kBranchPrefix):module(kBranch);
       case 15: case 16: case 17: return module(kAccess);
       case 18: return module(kShared);
       case 19: return test.b?module(kLocalAtomic):module(kAtomic);
@@ -177,7 +196,7 @@ struct Compute{
           break;
         }
         case 14:{
-          bool first=a==0?(i/wave)%2==0:a==1?i%wave<wave/2:a==2?i%2==0:
+          bool first=c?i%wave<a:a==0?(i/wave)%2==0:a==1?i%wave<wave/2:a==2?i%2==0:
                      ((i*2654435761u)^(i*780291637u))<0x80000000u;
           expected=i;
           for(int j=0;j<64;j++) expected=first?expected*1664525u+1013904223u:(expected+17u)*22695477u;
@@ -210,7 +229,7 @@ static bool graphics(Manifest& m);
 static bool run(){
   Manifest m;
   m.field("topic",selected.id);
-  m.field("queue_family",C.qfam);
+  m.field("workload_submits",1);
   bool ok=selected.id<=20?baseline::dispatch<Compute>(m):graphics(m);
   return ok && m.write();
 }

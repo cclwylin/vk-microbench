@@ -2,6 +2,19 @@
 # Regenerate the embedded SPIR-V. Requires glslangValidator.
 set -e
 cd "$(dirname "$0")"
+# Compare the exact input/output set without depending on a compiler version.
+export LC_ALL=C
+shader_files(){
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum regen_shaders.sh shaders/* *_spv.h
+  else
+    shasum -a 256 regen_shaders.sh shaders/* *_spv.h
+  fi
+}
+if [ "${1:-}" = --check ]; then
+  shader_files | diff -u shaders.sha256 -
+  exit
+fi
 tmp=$(mktemp -d .shaders.XXXXXX)
 trap 'rm -r "$tmp"' EXIT
 
@@ -35,7 +48,7 @@ generate baseline_spv.h "kPassFrag stage.frag -Os" "kHeavyFrag stage.frag -DHEAV
   "kChaseComp memory.comp -DCHASE -Os" "kReadComp memory.comp -DREAD -Os" \
   "kWriteComp memory.comp -DWRITE -Os" "kCopyComp memory.comp -Os"
 generate p1_compute_spv.h "kAlu alu.comp -Os" "kHalf alu.comp -DHALF -Os" \
-  "kPressure pressure.comp -Os" "kBranch branch.comp -Os" "kAccess access.comp -Os" \
+  "kPressure pressure.comp -Os" "kBranch branch.comp -Os" "kBranchPrefix branch.comp -DPREFIX -Os" "kAccess access.comp -Os" \
   "kShared shared.comp -Os" "kAtomic atomic.comp -Os" "kLocalAtomic atomic.comp -DSHARED -Os" \
   "kSync sync.comp -Os"
 generate p1_graphics_spv.h "kFetch1 fetch.vert -DATTR=1 -Os" "kFetch2 fetch.vert -DATTR=2 -Os" \
@@ -102,3 +115,6 @@ generate p6_spv.h "kP6RayQuery p6_ray.comp --target-env vulkan1.2 -Os" \
   "kP6Miss p6.rmiss --target-env vulkan1.2 -Os" \
   "kP6Closest p6.rchit --target-env vulkan1.2 -Os" \
   "kP6AnyHit p6.rahit --target-env vulkan1.2 -Os"
+
+shader_files > "$tmp/shaders.sha256"
+mv "$tmp/shaders.sha256" shaders.sha256

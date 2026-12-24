@@ -12,11 +12,20 @@ if(BUILD_TESTING)
   option(VK_MICROBENCH_DEVICE_TESTS "Run functional tests on a Vulkan device" OFF)
   find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
+    add_test(NAME capture-profiles COMMAND ${Python3_EXECUTABLE} -B
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/profiles.py $<TARGET_FILE:vk-microbench>)
+    add_test(NAME capture-index COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/captures.py)
     add_test(NAME issue-cycles COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/issue_cycles.py)
     add_test(NAME p5-cycles COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/p5_cycles.py)
   endif()
   if(VK_MICROBENCH_DEVICE_TESTS)
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME capture-smoke COMMAND ${Python3_EXECUTABLE} -B
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke.py $<TARGET_FILE:vk-microbench>)
+    add_test(NAME overlap-readback COMMAND ${Python3_EXECUTABLE} -B
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/overlap_readback.py $<TARGET_FILE:vk-microbench>)
+    add_test(NAME simulator-p1-boundaries COMMAND ${Python3_EXECUTABLE} -B
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/p1_boundaries.py $<TARGET_FILE:vk-microbench>)
     add_test(NAME simulator-baselines COMMAND ${Python3_EXECUTABLE}
              ${CMAKE_CURRENT_SOURCE_DIR}/tests/baselines.py $<TARGET_FILE:vk-microbench>)
     add_test(NAME simulator-p1 COMMAND ${Python3_EXECUTABLE}

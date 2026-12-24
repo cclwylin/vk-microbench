@@ -57,10 +57,25 @@ def check():
             assert d["invocations"] == 256 and d["words_per_invocation"] == 64
     trace = run("--test all --fixed-passes 2 --width 64 --height 64 --triangles 128 --layers 3")
     assert len(trace["results"]) == 19
+    assert [r["workload_submit"] for r in trace["results"]] == [
+        *range(1, 20, 2), *range(20, 25), *range(26, 33, 2)]
+    assert trace["submit_count"] == 33
     for row in trace["results"]:
         assert "ms_per_pass" not in row and "value" not in row
         assert row["draw_calls"] == (6 if row["test"] == "pixel" else 2)
-    for bad in ["command --op bad", "command --op draw-split --commands 3",
+    for variant in ("", "--depth on", "--blend on", "--msaa 4"):
+        flags = "--test pixel --no-sweep --fixed-passes 2 --width 64 --height 32 --layers 3 " + variant
+        checked = run(flags + " --verify --case-id test-pixel")
+        clean = run(flags + " --case-id test-pixel")
+        assert checked["case_id"] == clean["case_id"] == "test-pixel"
+        assert checked["image_checksum"] >= 0 and "image_checksum" not in clean
+        assert clean["submit_count"] == 1 and checked["submit_count"] == 2
+        assert checked["workload_submit"] == clean["workload_submit"] == 0
+        assert checked["spirv_hashes"] == clean["spirv_hashes"]
+    for bad in ["texel --filter invalid --fixed-passes 1", "triangle --topology invalid --fixed-passes 1",
+                "pixel --fixed-passes 1 --verify", "pixel --verify --no-sweep",
+                "pixel --fixed-passes 1 --no-sweep --format rgba16f --verify", "fma --case-id a/b",
+                "fma --case-id=", "command --op bad", "command --op draw-split --commands 3",
                 "command --op dispatch-split --commands 3", "fma --chains 3",
                 "fma --iterations 6 --chains 4", "stage --op vs --verify",
                 "memory --op copy --requests 2", "memory --op chase --requests 4",

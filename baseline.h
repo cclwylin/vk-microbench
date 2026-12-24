@@ -93,7 +93,9 @@ struct Manifest{
   void field(const char* key,uint64_t n){fields<<",\n  \""<<key<<"\": "<<n;}
   bool write(){
     std::ostringstream text;
-    text<<"{\n  \"test\": \""<<O.test<<"\", \"op\": \""<<(O.test=="fma"?"fp32":opt.op)
+    text<<"{";
+    capture::write(text);
+    text<<",\n  \"test\": \""<<O.test<<"\", \"op\": \""<<(O.test=="fma"?"fp32":opt.op)
         <<"\", \"mode\": \"trace\""<<fields.str()<<",\n  \"verified\": "
         <<(opt.verify?"true":"null")<<", \"results\": []\n}\n";
     printf("%s",text.str().c_str());
@@ -115,7 +117,7 @@ static void empty(){
   }
   VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   info.commandBufferCount=opt.commands; info.pCommandBuffers=cmds.data();
-  VK_CHECK(vkQueueSubmit(C.queue,1,&info,VK_NULL_HANDLE));
+  capture::submit(C.queue,info);
   VK_CHECK(vkQueueWaitIdle(C.queue));
   vkFreeCommandBuffers(C.dev,C.pool,opt.commands,cmds.data());
 }
@@ -372,7 +374,7 @@ template<class Job=Dispatch> static bool dispatch(Manifest& m){
 
 static bool run(){
   Manifest manifest;
-  manifest.field("queue_family",C.qfam);
+  manifest.field("workload_submits",1);
   if(!compute()) manifest.field("workload_submit",0);
   if(opt.op=="empty"){
     empty();
