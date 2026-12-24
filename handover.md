@@ -20,7 +20,7 @@ cmake -S . -B build -DVK_MICROBENCH_DEVICE_TESTS=ON
 cmake --build build -j2
 ```
 
-用子 shell 隔離驗證環境。若有多套 ICD，在括號內把 `VK_DRIVER_FILES` 指向目標 Lavapipe 的 ICD JSON，並用 `vulkaninfo --summary` 核對 `driverInfo`。CI 使用 Ubuntu 套件，版本可能不同。
+用子 shell 隔離驗證環境。若有多套 ICD，在括號內把 `VK_DRIVER_FILES` 指向目標 Lavapipe 的 ICD JSON，並用 `vulkaninfo --summary` 核對 `driverInfo`。CI 使用 Ubuntu 套件，版本可能不同。Vulkan 1.0 路徑在裝置 UUID 查詢前會一併啟用可用的 `VK_KHR_external_fence_capabilities`，相容於 Ubuntu 24.04 的驗證層 1.3.275。
 
 ```sh
 (

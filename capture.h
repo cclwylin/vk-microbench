@@ -58,6 +58,10 @@ static void configureInstance(VkInstanceCreateInfo& info,bool clock,bool manifes
     if(has(properties) && has(external)){
       if(!clock) instanceExtensions.push_back(properties);
       instanceExtensions.push_back(external);
+      // ID properties are shared by several Vulkan 1.0 extensions. VVL
+      // 1.3.275 checks the external-fence parent even for a device UUID.
+      const char* fence=VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME;
+      if(has(fence)) instanceExtensions.push_back(fence);
       uuidViaExtension=true;
     }
   }
