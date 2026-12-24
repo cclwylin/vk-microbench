@@ -135,10 +135,10 @@ python3 tools/p6.py --id 89 --id 90 --run --out p6-first
 python3 tools/p6.py --run --verify --require-all --out p6-checks
 ```
 
-- 每組固定發射 256×256 條 ray，一次 dispatch（第 95 項 pipeline 組為一次 traceRays）。擷取時省略 `--verify`，以 JSON 的 `workload_submit` 和 `workload_submits` 取出工作區間；上傳和（第 94 項以外）AS build 都在區間外。
-- `--verify` 回讀每條 ray 的結果，將命中數與 CPU 解析式參考值 `expected_hits` 比對；隨機方向和 alpha 組容許 `hit_tolerance` 內的浮點邊界差異。
+- 每輪追蹤 256×256 條 ray，由一次 dispatch 或第 95 項的 traceRays 執行。只有 `94-animated` 跑八輪。擷取時省略 `--verify`，依 JSON 的 `workload_submit` 取出唯一一筆工作提交，排除上傳、前置建置及回讀。
+- `--verify` 會在工作結束後回讀，逐輪比對 CPU 參考命中數 `expected_hits`。alpha 組另查每條射線的命中判定，避免正負誤差互相抵消。更新組另核對每輪命中距離。
 - P6 需 Vulkan 1.2 加 `VK_KHR_acceleration_structure`、`VK_KHR_ray_query`；第 95 項 pipeline 組另需 `VK_KHR_ray_tracing_pipeline`。不支援時程式回傳 77，runner 會列出原因。省略 `--require-all` 可允許跳過。
-- **P6 尚未在 ray tracing 硬體上驗證**：場景和 `--verify` 期望值都是解析式推導，第一次在真硬體（或 simulator）上跑時請把命中數超出 `hit_tolerance` 的組別回報，不要直接當成效能結論。
+- Mesa 26.2.2 Lavapipe 用於功能與同步驗證。到實體 RT 硬體或 simulator 時，先核對命中結果與驗證訊息，再用 simulator 的事件分析效能。
 
 ## 1. 先跑這四筆
 
@@ -487,15 +487,16 @@ P0～P5 覆蓋 raster、compute、memory 和排程，但完全沒碰 traversal�
 
 **判讀方式**
 
-- 每組 JSON 記錄 `rays`、`triangles`、`instances`、`expected_hits` 和區間內的 `builds_in_window` / `updates_in_window`。先核對命中數與 `expected_hits` 的差距在 `hit_tolerance` 內，再解讀 cycle；命中數不對代表場景或同步有問題，不是效能現象。
+- JSON 的 `rays` 與 `expected_hits` 都以單輪為單位。`builds_in_window` 計算完整建置次數，`updates_in_window` 和 `tlas_updates_in_window` 分別計算 BLAS 與 TLAS 更新次數。`dispatches` 計算射線查詢派發，`animation_dispatches` 另計工作區間內的頂點修改派發。
 - 第 90 項四組的命中數不同（隨機和 bounce 方向有 miss），比較時用每 ray 和每命中 ray 兩種分母，並對照第 91 項的 miss 成本下限。
-- 第 94 項的 build 組用 `PREFER_FAST_BUILD`、其餘用 `PREFER_FAST_TRACE`，update 組在 setup 先把平面移高 0.5 再於區間內 update；animated 組每輪把平面 z 在 0 和 0.05 間切換。比較 update 與 rebuild 時要把後續 trace 的 traversal 變化一起算。
-- 第 92、95 項的 alpha 接受規則是 `hash(primitiveID) % 100 < density`，CPU 參考值用同一規則逐 ray 推導命中三角形，因此密度掃描的命中數是解析值，不是統計估計。
+- 第 94 項的 build 組以 `PREFER_FAST_BUILD` 建置 BLAS，其餘以 `PREFER_FAST_TRACE` 建置 BLAS。rebuild 組先在擷取前建立 BLAS 和 TLAS，再在工作區間內用原物件完整重建。update 組在前置階段把平面移高 0.5，animated 組每輪在區間內修改頂點，讓平面高度在 0.05 和 0 之間交替。兩組每次都依序更新 BLAS 與 TLAS，讓頂層包圍盒跟著頂點移動。
+- `94-animated` 共追蹤 524,288 條射線。擷取時重用同一個輸出區，驗證時分開保留八輪結果，在工作結束後一次回讀。預期命中距離依序為 1.95、2.0 交替，單次 update 則是 1.5。
+- 第 92、95 項全部對照組的平面中心一起沿 X 軸移動 -1/4096（負 1/128 格），避免射線剛好打在共邊。CPU 將交點換回平面座標後，依 `hash32(primitiveID ^ 0x9e3779b9) % 100 < density` 判定。25%、50%、75% 的預期命中分別為 16,185、32,891、49,626。命中總數差距與逐條判定相異數都不能超過 16。
 
 **P6 實作與驗收條件**
 
 - 固定每組工作量與 seed，不做校正、不插 timestamp query。擷取時排除上傳、setup build 和驗證回讀；效能結論使用 simulator 的 cycle 與事件。
-- 裝置缺少 RT extension 或 feature 時回傳 77 並保留原因。**本系列尚未在 ray tracing 硬體上驗證**，`--verify` 期望值為解析式推導；第一次實跑的命中數比對就是功能驗收，超出容許範圍先查場景、barrier 和 descriptor，不要調整容許值掩蓋問題。
+- 裝置缺少必要功能時回傳 77 並保留原因。Khronos 驗證層與同步驗證都應無錯誤。共用 scratch 的建置屏障須涵蓋加速結構讀寫，射線查詢只使用 compute 階段，只有第 95 項的兩個 pipeline 組在屏障中指定 RT shader 階段。
 
 ## 3. 第一輪怎麼排
 

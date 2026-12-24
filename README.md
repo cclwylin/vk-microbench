@@ -480,13 +480,12 @@ both sides.
 ## P6 ray tracing workloads
 
 The [P6 plan](plan.md#p6-ray-tracing) adds **31 fixed cases** for the ray
-traversal path. Every case casts the same 256×256 ray grid in one dispatch
-(or one `traceRays` in topic 95) against a deterministic scene. Capture
-externally without `--verify`; the zero-based `workload_submit` excludes
-uploads and, except in topic 94, the acceleration structure builds.
-`--verify` reads back the per-ray results and compares the hit count with
-an analytic CPU reference (`expected_hits` in the manifest, with
-`hit_tolerance` for cases where float edge effects can flip a few rays).
+traversal path. Each trace casts 256×256 rays in one compute dispatch or
+one ray pipeline launch. `94-animated` runs eight rounds. All other cases
+trace once. Capture externally without `--verify`. The zero-based
+`workload_submit` skips uploads and setup builds. The workload always
+occupies one submit. Use `--verify` separately to read the results back
+and compare each round with its analytic CPU reference.
 
 ```sh
 ./build/vk-microbench --list-p6
@@ -506,13 +505,27 @@ python3 tools/p6.py --run --verify --require-all --out p6-checks
 | 95 | 3 | The same scene and rays via compute ray query, the ray pipeline, and the pipeline with an any-hit alpha test. |
 | 96 | 4 | Grid, clustered, long-thin and overlapping-triangle layouts at a fixed 8,192 triangles. |
 
+Topics 92 and 95 translate the plane by -1/4096 on X, including the
+opaque controls. This keeps rays off shared triangle edges. At 25%, 50%
+and 75% density the expected hit counts are 16,185, 32,891 and 49,626.
+Verification checks both the hit count and the number of per-ray hit/miss
+disagreements against the original tolerance of 16.
+
+Topic 94 rebuilds the existing BLAS and TLAS in `94-rebuild`. Both update
+cases refit the BLAS and then the TLAS after moving vertices. The manifest
+counts BLAS updates in `updates_in_window` and TLAS updates in
+`tlas_updates_in_window`. `dispatches` counts ray queries and
+`animation_dispatches` counts vertex updates in the same window.
+In verification mode, each animated round writes to its own output range.
+A single readback after the workload checks hit distances for all eight rounds.
+
 P6 needs Vulkan 1.2 with `VK_KHR_acceleration_structure` and
-`VK_KHR_ray_query`; topic 95 pipeline cases also need
-`VK_KHR_ray_tracing_pipeline`. Unsupported cases return 77 and are reported
-as skips; use `--require-all` to fail on any skip. P6 has not yet been
-verified on ray tracing hardware: the scenes and `--verify` expectations
-are analytic, so treat the first hardware run as the functional check and
-report any hit-count mismatch beyond `hit_tolerance`.
+`VK_KHR_ray_query`. Topic 95 pipeline cases also need
+`VK_KHR_ray_tracing_pipeline`. Unsupported cases return 77. Use
+`--require-all` to fail on any skip. Check both Vulkan validation and
+synchronization validation alongside the CPU reference. Mesa 26.2.2
+Lavapipe provides a software functional check. Verify on the target RT
+hardware or simulator before interpreting simulator cycle counts.
 
 ## Cross-frame overlap
 

@@ -2,12 +2,9 @@
 #pragma once
 #include "p6_spv.h"
 
-// P6 ray tracing workloads. Every case casts a fixed 256x256 ray grid in one
-// dispatch (or one traceRays) against a deterministic scene, so the capture
-// window contains exactly the traversal work named by the topic. Setup
-// submits (uploads, and AS builds except in topic 94) are counted in
-// workload_submit and stay outside the window. --verify readback compares
-// the hit count with an analytic CPU reference; see expectedHits().
+// P6 casts a 256x256 ray grid per trace. Topic 94 can also build or update
+// acceleration structures inside the workload. Keep setup and readback in
+// separate submits, outside the single capture submit.
 namespace p6 {
 namespace rt {
 
@@ -127,6 +124,12 @@ static Scene overlap(){ // 8192 copies of one large triangle in z layers
   return s;
 }
 
+// In grid cells the unshifted ray coordinates have odd multiples of 1/80
+// as their fractional parts. Moving the plane by 1/128 cell breaks diagonal
+// ties without moving a ray across a grid line. Use the same scene for all
+// opaque and alpha controls in topics 92 and 95, including the RT pipeline.
+constexpr float ALPHA_GRID_X=-1.0f/4096;
+
 // ---- CPU reference (mirrors shaders/p6_ray.glsl) --------------------------
 static uint32_t hash32(uint32_t x){
   x^=x>>16; x*=0x7feb352du; x^=x>>15; x*=0x846ca68bu; x^=x>>16;
@@ -175,6 +178,7 @@ static bool expectedHit(uint32_t index,const Params& p){
       return std::abs(x)<=half && std::abs(y)<=half;
     }
     case 92: case 95: {
+      x-=ALPHA_GRID_X;
       if(std::abs(x)>1 || std::abs(y)>1) return false;
       if(p.density>=100) return true;
       uint32_t n=64;
@@ -301,9 +305,12 @@ static void barrier(VkCommandBuffer cb,VkPipelineStageFlags srcStage,
   vkCmdPipelineBarrier(cb,srcStage,dstStage,0,1,&bar,0,nullptr,0,nullptr);
 }
 constexpr VkPipelineStageFlags STAGE_AS=VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+constexpr VkPipelineStageFlags STAGE_CS=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 constexpr VkPipelineStageFlags STAGE_RT=VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
 constexpr VkAccessFlags ACCESS_AS_READ=VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 constexpr VkAccessFlags ACCESS_AS_WRITE=VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+constexpr VkAccessFlags ACCESS_AS_RW=ACCESS_AS_READ|ACCESS_AS_WRITE;
+constexpr VkAccessFlags ACCESS_SHADER_RW=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
 
 static VkAccelerationStructureInstanceKHR instance(VkDeviceAddress blas,
     float scale,float tx,float ty){
@@ -322,6 +329,8 @@ struct Setup{
   Scene scene;
   Params params;
   uint32_t instances=1;
+  VkBuildAccelerationStructureFlagsKHR tlasFlags=
+      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
   VkBuildAccelerationStructureFlagsKHR blasFlags=
       VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
 };
@@ -339,7 +348,7 @@ static Setup setupCase(){
       s.params.flags=test.a?FLAG_TERMINATE:0;
       break;
     case 92:
-      s.scene=gridPlane(64,0);
+      s.scene=gridPlane(64,0,1.0f,ALPHA_GRID_X);
       s.scene.opaque=test.a>=100;
       s.params.density=test.a;
       break;
@@ -353,11 +362,13 @@ static Setup setupCase(){
       s.scene=gridPlane(64,0);
       if(test.a==0)
         s.blasFlags=VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
-      if(test.a>=2)
+      if(test.a>=2){
         s.blasFlags|=VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+        s.tlasFlags|=VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+      }
       break;
     case 95:
-      s.scene=gridPlane(64,0);
+      s.scene=gridPlane(64,0,1.0f,ALPHA_GRID_X);
       s.scene.opaque=test.a<2;
       s.params.density=test.a<2?100:50;
       break;
@@ -375,17 +386,23 @@ static bool runRt(Manifest& m){
   const Scene& scene=setup.scene;
   const Params& params=setup.params;
   const bool usePipeline=pipeline();
+  const VkPipelineStageFlags traceStage=usePipeline?STAGE_RT:STAGE_CS;
+  const bool firstBuild=test.id==94 && test.a==0;
   const bool rebuild=test.id==94 && test.a==1;
-  const bool buildInWindow=test.id==94 && test.a<=1;
+  const bool update=test.id==94 && test.a>=2;
   const bool animated=test.id==94 && test.a==3;
   const uint32_t traceCount=animated?8:1;
+  // Retain all rounds for verification without inserting copies in the trace.
+  const uint32_t outputSlots=baseline::opt.verify?traceCount:1;
+  constexpr VkDeviceSize outputBytes=RAYS*16;
 
   VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
   VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtProps{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
   VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-  props2.pNext=&asProps; asProps.pNext=&rtProps;
+  props2.pNext=&asProps;
+  if(usePipeline) asProps.pNext=&rtProps;
   vkGetPhysicalDeviceProperties2(C.phys,&props2);
 
   const VkBufferUsageFlags inputUsage=
@@ -396,10 +413,6 @@ static bool runRt(Manifest& m){
   auto blasGeo=trianglesGeometry(scene,address(verts),address(idx));
   Accel blas=createAccel(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,blasGeo,
                          scene.prims(),setup.blasFlags);
-  Accel blas2;
-  if(rebuild) blas2=createAccel(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-      blasGeo,scene.prims(),VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR);
-
   auto makeInstances=[&](VkDeviceAddress blasAddr){
     std::vector<VkAccelerationStructureInstanceKHR> list;
     uint32_t tiles=(uint32_t)std::sqrt((double)setup.instances);
@@ -414,22 +427,10 @@ static bool runRt(Manifest& m){
   Buffer instBuf=makeBufferDA(instances.size()*sizeof(instances[0]),inputUsage);
   auto tlasGeo=instancesGeometry(address(instBuf));
   Accel tlas=createAccel(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,tlasGeo,
-      setup.instances,VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR);
-  std::vector<VkAccelerationStructureInstanceKHR> instances2;
-  Buffer instBuf2; Accel tlas2;
-  VkAccelerationStructureGeometryKHR tlasGeo2{};
-  if(rebuild){
-    instances2=makeInstances(blas2.addr);
-    instBuf2=makeBufferDA(instances2.size()*sizeof(instances2[0]),inputUsage);
-    tlasGeo2=instancesGeometry(address(instBuf2));
-    tlas2=createAccel(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,tlasGeo2,
-        setup.instances,VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR);
-  }
-  Accel& traceTlas=rebuild?tlas2:tlas;
+      setup.instances,setup.tlasFlags);
 
-  VkDeviceSize scratchSize=std::max({blas.sizes.buildScratchSize,
-      blas.sizes.updateScratchSize,tlas.sizes.buildScratchSize,
-      blas2.sizes.buildScratchSize,tlas2.sizes.buildScratchSize});
+  VkDeviceSize scratchSize=std::max({blas.sizes.buildScratchSize,blas.sizes.updateScratchSize,
+      tlas.sizes.buildScratchSize,tlas.sizes.updateScratchSize});
   Buffer scratch=makeBufferDA(scratchSize+asProps.minAccelerationStructureScratchOffsetAlignment,
       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
   VkDeviceAddress scratchAddr;
@@ -438,7 +439,7 @@ static bool runRt(Manifest& m){
     uint32_t align=asProps.minAccelerationStructureScratchOffsetAlignment;
     scratchAddr=(base+align-1)/align*align;
   }
-  Buffer output=makeBuffer(RAYS*16,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|
+  Buffer output=makeBuffer(outputBytes*outputSlots,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|
       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
   // Descriptors: TLAS + per-ray output; a second set for the vertex animator.
@@ -457,34 +458,40 @@ static bool runRt(Manifest& m){
   li.bindingCount=1; li.pBindings=&animBinding;
   VK_CHECK(vkCreateDescriptorSetLayout(C.dev,&li,nullptr,&animLayout));
   VkDescriptorPoolSize poolSizes[]={
-      {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,1},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2}};
+      {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,outputSlots},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,outputSlots+1}};
   VkDescriptorPool pool;
   VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  pi.maxSets=2; pi.poolSizeCount=2; pi.pPoolSizes=poolSizes;
+  pi.maxSets=outputSlots+1; pi.poolSizeCount=2; pi.pPoolSizes=poolSizes;
   VK_CHECK(vkCreateDescriptorPool(C.dev,&pi,nullptr,&pool));
-  VkDescriptorSetLayout layouts[]={layout,animLayout};
-  VkDescriptorSet sets[2];
+  std::vector<VkDescriptorSetLayout> layouts(outputSlots,layout);
+  layouts.push_back(animLayout);
+  std::vector<VkDescriptorSet> sets(layouts.size());
   VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-  dai.descriptorPool=pool; dai.descriptorSetCount=2; dai.pSetLayouts=layouts;
-  VK_CHECK(vkAllocateDescriptorSets(C.dev,&dai,sets));
+  dai.descriptorPool=pool; dai.descriptorSetCount=pi.maxSets; dai.pSetLayouts=layouts.data();
+  VK_CHECK(vkAllocateDescriptorSets(C.dev,&dai,sets.data()));
   VkWriteDescriptorSetAccelerationStructureKHR asWrite{
       VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
   asWrite.accelerationStructureCount=1;
-  asWrite.pAccelerationStructures=&traceTlas.handle;
-  VkDescriptorBufferInfo outInfo{output.buf,0,output.size};
+  asWrite.pAccelerationStructures=&tlas.handle;
+  VkDescriptorBufferInfo outInfo{output.buf,0,outputBytes};
   VkDescriptorBufferInfo vertInfo{verts.buf,0,verts.size};
   VkWriteDescriptorSet writes[3]{};
   writes[0].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; writes[0].pNext=&asWrite;
-  writes[0].dstSet=sets[0]; writes[0].dstBinding=0; writes[0].descriptorCount=1;
+  writes[0].dstBinding=0; writes[0].descriptorCount=1;
   writes[0].descriptorType=VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
   writes[1].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[1].dstSet=sets[0]; writes[1].dstBinding=1; writes[1].descriptorCount=1;
+  writes[1].dstBinding=1; writes[1].descriptorCount=1;
   writes[1].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[1].pBufferInfo=&outInfo;
   writes[2].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[2].dstSet=sets[1]; writes[2].dstBinding=0; writes[2].descriptorCount=1;
+  writes[2].dstSet=sets.back(); writes[2].dstBinding=0; writes[2].descriptorCount=1;
   writes[2].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[2].pBufferInfo=&vertInfo;
-  vkUpdateDescriptorSets(C.dev,3,writes,0,nullptr);
+  for(uint32_t slot=0;slot<outputSlots;slot++){
+    writes[0].dstSet=writes[1].dstSet=sets[slot];
+    outInfo.offset=slot*outputBytes;
+    vkUpdateDescriptorSets(C.dev,2,writes,0,nullptr);
+  }
+  vkUpdateDescriptorSets(C.dev,1,&writes[2],0,nullptr);
 
   // Pipelines.
   VkPushConstantRange pushRange{
@@ -568,7 +575,7 @@ static bool runRt(Manifest& m){
     VK_CHECK(vkCreateComputePipelines(C.dev,VK_NULL_HANDLE,1,&ci,nullptr,&pipelineHandle));
   }
   VkPipeline animPipeline=VK_NULL_HANDLE;
-  if(test.id==94 && test.a>=2){
+  if(update){
     modules[4]=module(kP6Anim);
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.layout=animPipeLayout;
@@ -585,8 +592,6 @@ static bool runRt(Manifest& m){
         {&verts,scene.verts.data(),scene.verts.size()*4,0},
         {&idx,scene.idx.data(),scene.idx.size()*4,0},
         {&instBuf,instances.data(),instances.size()*sizeof(instances[0]),0}};
-    if(rebuild) uploads.push_back(
-        {&instBuf2,instances2.data(),instances2.size()*sizeof(instances2[0]),0});
     if(usePipeline) uploads.push_back({&sbt,sbtData.data(),sbtData.size(),sbtOffset});
     VkDeviceSize total=0;
     for(auto& up:uploads){ up.dstOffset=up.dst==&sbt?sbtOffset:0; total+=alignUp((uint32_t)up.size,16); }
@@ -603,24 +608,25 @@ static bool runRt(Manifest& m){
     }
     vkUnmapMemory(C.dev,staging.mem);
     barrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
-            STAGE_AS|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|STAGE_RT,
+            STAGE_AS|traceStage,
             ACCESS_AS_READ|VK_ACCESS_SHADER_READ_BIT);
     submitWait(cb); setupSubmits++;
     freeBuffer(staging);
   }
 
-  auto cmdTrace=[&](VkCommandBuffer cb){
+  auto cmdTrace=[&](VkCommandBuffer cb,uint32_t round){
+    const auto* set=&sets[outputSlots==1?0:round];
     if(usePipeline){
       vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,pipelineHandle);
       vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,pipeLayout,
-                              0,1,sets,0,nullptr);
+                              0,1,set,0,nullptr);
       vkCmdPushConstants(cb,pipeLayout,pushRange.stageFlags,0,sizeof(params),&params);
       fn.cmdTraceRays(cb,&sbtRegions[0],&sbtRegions[1],&sbtRegions[2],&sbtRegions[3],
                       RAYS,1,1);
     }else{
       vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,pipelineHandle);
       vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,pipeLayout,
-                              0,1,sets,0,nullptr);
+                              0,1,set,0,nullptr);
       vkCmdPushConstants(cb,pipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(params),&params);
       vkCmdDispatch(cb,RAYS/64,1,1);
     }
@@ -629,71 +635,45 @@ static bool runRt(Manifest& m){
     struct{ uint32_t count; float dz; } push{(uint32_t)scene.verts.size()/3,dz};
     vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,animPipeline);
     vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,animPipeLayout,
-                            0,1,&sets[1],0,nullptr);
+                            0,1,&sets.back(),0,nullptr);
     vkCmdPushConstants(cb,animPipeLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,8,&push);
     vkCmdDispatch(cb,(push.count+63)/64,1,1);
   };
-  auto cmdBuildPair=[&](VkCommandBuffer cb,Accel& b,Accel& t,
-                        const VkAccelerationStructureGeometryKHR& tg){
-    cmdBuild(cb,b,nullptr,VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+  auto cmdBuildPair=[&](VkCommandBuffer cb,bool refit){
+    cmdBuild(cb,blas,refit?&blas:nullptr,VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
              blasGeo,scene.prims(),setup.blasFlags,scratchAddr);
-    barrier(cb,STAGE_AS,ACCESS_AS_WRITE,STAGE_AS,ACCESS_AS_READ);
-    cmdBuild(cb,t,nullptr,VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
-             tg,setup.instances,
-             VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,scratchAddr);
-    barrier(cb,STAGE_AS,ACCESS_AS_WRITE,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|STAGE_RT,ACCESS_AS_READ);
+    // The TLAS consumes the BLAS and reuses its scratch region for reads and writes.
+    barrier(cb,STAGE_AS,ACCESS_AS_RW,STAGE_AS,ACCESS_AS_RW);
+    cmdBuild(cb,tlas,refit?&tlas:nullptr,VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+             tlasGeo,setup.instances,setup.tlasFlags,scratchAddr);
+    barrier(cb,STAGE_AS,ACCESS_AS_WRITE,traceStage,ACCESS_AS_READ);
+  };
+  auto cmdMovePlane=[&](VkCommandBuffer cb,float dz){
+    // Finish the preceding traversal and AS accesses before reusing the
+    // vertex, scratch and AS buffers (and the output slot in capture mode).
+    barrier(cb,STAGE_AS|STAGE_CS,ACCESS_AS_RW|ACCESS_SHADER_RW,
+            STAGE_AS|STAGE_CS,ACCESS_AS_RW|ACCESS_SHADER_RW);
+    cmdAnim(cb,dz);
+    // Vertex data is a build input buffer, not an acceleration structure.
+    barrier(cb,STAGE_CS,VK_ACCESS_SHADER_WRITE_BIT,STAGE_AS,VK_ACCESS_SHADER_READ_BIT);
   };
 
-  uint32_t buildsInWindow=0,updatesInWindow=0;
-  if(!buildInWindow){ // Setup build outside the capture window.
+  if(!firstBuild){
     auto cb=beginCmd();
-    cmdBuildPair(cb,blas,tlas,tlasGeo);
-    if(test.id==94 && test.a==2){ // Move the plane; the update is the workload.
-      barrier(cb,STAGE_AS,ACCESS_AS_READ,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-              VK_ACCESS_SHADER_WRITE_BIT);
-      cmdAnim(cb,0.5f);
-      barrier(cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
-              STAGE_AS,ACCESS_AS_READ);
-    }
+    cmdBuildPair(cb,false);
+    if(rebuild) barrier(cb,STAGE_AS,ACCESS_AS_RW,STAGE_AS,ACCESS_AS_RW);
+    if(update && !animated) cmdMovePlane(cb,0.5f);
     submitWait(cb); setupSubmits++;
   }
 
-  { // The capture window: one submit.
+  { // A full rebuild reuses the pair initialized in setup, in BUILD mode.
     auto cb=beginCmd();
-    if(test.id==94 && test.a==0){
-      cmdBuildPair(cb,blas,tlas,tlasGeo);
-      buildsInWindow=2;
-      cmdTrace(cb);
-    }else if(rebuild){
-      cmdBuildPair(cb,blas2,tlas2,tlasGeo2);
-      buildsInWindow=2;
-      cmdTrace(cb);
-    }else if(test.id==94 && test.a==2){
-      cmdBuild(cb,blas,&blas,VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-               blasGeo,scene.prims(),setup.blasFlags,scratchAddr);
-      updatesInWindow=1;
-      barrier(cb,STAGE_AS,ACCESS_AS_WRITE,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-              ACCESS_AS_READ);
-      cmdTrace(cb);
-    }else if(animated){
-      for(uint32_t k=0;k<traceCount;k++){
-        cmdAnim(cb,k%2?-0.05f:0.05f);
-        barrier(cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,
-                STAGE_AS,ACCESS_AS_READ);
-        cmdBuild(cb,blas,&blas,VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
-                 blasGeo,scene.prims(),setup.blasFlags,scratchAddr);
-        barrier(cb,STAGE_AS,ACCESS_AS_WRITE,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                ACCESS_AS_READ);
-        cmdTrace(cb);
-        if(k+1<traceCount)
-          barrier(cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                  ACCESS_AS_READ|VK_ACCESS_SHADER_WRITE_BIT,
-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT);
-      }
-      updatesInWindow=traceCount;
-    }else{
-      cmdTrace(cb);
+    if(firstBuild || rebuild) cmdBuildPair(cb,false);
+    for(uint32_t k=0;k<traceCount;k++){
+      if(animated) cmdMovePlane(cb,k%2?-0.05f:0.05f);
+      // Moving the plane also changes the bounds seen by the TLAS.
+      if(update) cmdBuildPair(cb,true);
+      cmdTrace(cb,k);
     }
     submitWait(cb);
   }
@@ -703,7 +683,7 @@ static bool runRt(Manifest& m){
     Buffer host=makeBuffer(output.size,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     auto cb=beginCmd();
-    barrier(cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|STAGE_RT,VK_ACCESS_SHADER_WRITE_BIT,
+    barrier(cb,traceStage,VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
     VkBufferCopy copy{0,0,output.size};
     vkCmdCopyBuffer(cb,output.buf,host.buf,1,&copy);
@@ -712,18 +692,29 @@ static bool runRt(Manifest& m){
     submitWait(cb);
     const uint32_t* data;
     VK_CHECK(vkMapMemory(C.dev,host.mem,0,host.size,0,(void**)&data));
-    uint32_t hits=0;
-    for(uint32_t i=0;i<RAYS;i++){
-      uint32_t hit=data[i*4],prim=data[i*4+1],inst=data[i*4+2];
-      if(hit>1 || (hit && (prim>=scene.prims() || inst>=setup.instances))) ok=false;
-      hits+=hit==1;
-    }
-    uint32_t expected=expectedHits(params);
-    uint32_t diff=hits>expected?hits-expected:expected-hits;
-    if(diff>hitTolerance(params)){
-      fprintf(stderr,"hit count %u differs from analytic %u (tolerance %u)\n",
-              hits,expected,hitTolerance(params));
-      ok=false;
+    const uint32_t expected=expectedHits(params),tolerance=hitTolerance(params);
+    for(uint32_t k=0;k<traceCount;k++){
+      const uint32_t* row=data+k*RAYS*4;
+      const float planeZ=animated?(k%2?0.0f:0.05f):(update?0.5f:0.0f);
+      uint32_t hits=0,mismatches=0;
+      for(uint32_t i=0;i<RAYS;i++){
+        uint32_t hit=row[i*4],prim=row[i*4+1],inst=row[i*4+2];
+        if(hit>1 || (hit && (prim>=scene.prims() || inst>=setup.instances))) ok=false;
+        hits+=hit==1;
+        // Opposing alpha errors can cancel in the total hit count.
+        if(params.density<100 && (hit==1)!=expectedHit(i,params)) mismatches++;
+        if(update && hit){
+          float t;
+          memcpy(&t,&row[i*4+3],sizeof(t));
+          if(!std::isfinite(t) || std::abs(t-(params.originZ-planeZ))>1e-4f) mismatches++;
+        }
+      }
+      uint32_t diff=hits>expected?hits-expected:expected-hits;
+      if(diff>tolerance || mismatches>tolerance){
+        fprintf(stderr,"round %u: %u hits, expected %u, %u mismatched rays (tolerance %u)\n",
+                k,hits,expected,mismatches,tolerance);
+        ok=false;
+      }
     }
     vkUnmapMemory(C.dev,host.mem);
     freeBuffer(host);
@@ -743,8 +734,10 @@ static bool runRt(Manifest& m){
   m.field("pipeline",usePipeline?1:0);
   m.field("dispatches",usePipeline?0:traceCount);
   m.field("trace_rays",usePipeline?1:0);
-  m.field("builds_in_window",buildsInWindow);
-  m.field("updates_in_window",updatesInWindow);
+  m.field("animation_dispatches",animated?traceCount:0);
+  m.field("builds_in_window",firstBuild || rebuild?2:0);
+  m.field("updates_in_window",update?traceCount:0);
+  m.field("tlas_updates_in_window",update?traceCount:0);
   m.field("expected_hits",expectedHits(params));
   m.field("hit_tolerance",hitTolerance(params));
 
@@ -757,7 +750,6 @@ static bool runRt(Manifest& m){
   vkDestroyDescriptorSetLayout(C.dev,layout,nullptr);
   vkDestroyDescriptorSetLayout(C.dev,animLayout,nullptr);
   freeAccel(tlas); freeAccel(blas);
-  if(rebuild){ freeAccel(tlas2); freeAccel(blas2); freeBuffer(instBuf2); }
   freeBuffer(instBuf); freeBuffer(idx); freeBuffer(verts);
   freeBuffer(scratch); freeBuffer(output);
   if(usePipeline) freeBuffer(sbt);
