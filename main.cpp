@@ -45,8 +45,9 @@ static void usage(){
 "  --test p4 --op NAME   see --list-p4, --verify for output checks\n"
 "  --test p3 --op NAME   see --list-p3, --offsets FILE for topics 50/51\n"
 "  --test p2 --op NAME   use --list-p2 for all presets, --verify for output checks\n"
+"    extra P2 ops: 39-renderpass-N, 39-dynamic-N, 39-dynamic-khr-N (N=1/4/16/64)\n"
 "  --test p1 --op NAME   use --list-p1 for all presets, --wave-size 4/8/16/32/64\n"
-"    extra P1 ops: 14-prefix-N, 19-ssbo-fan-N, 19-shared-fan-N\n"
+"    extra P1 ops: 14-prefix-N, 18-strideN, 19-ssbo-fan-N, 19-shared-fan-N\n"
 "  --test command|stage|fma|memory   (one fixed simulator workload)\n"
 "  --fixed-passes N      rate tests: one recording, no timing/calibration\n"
 "  --no-sweep            run single config from flags below\n"
@@ -206,6 +207,7 @@ static std::vector<Result> results;
 struct AttachmentOps{
   bool load=false,discard=false,transient=false,loadDepth=false;
   bool generalColor=false,noResolve=false;
+  bool explicitLayout=false,dynamic=false;
 };
 struct Target{
   uint32_t w,h; VkFormat fmt; VkSampleCountFlagBits samples;
@@ -213,7 +215,7 @@ struct Target{
   VkImageLayout colorLayout;
   uint32_t count;
   Image& output(uint32_t index){return resolve[index].img?resolve[index]:color[index];}
-  VkRenderPass rp; VkFramebuffer fb;
+  VkRenderPass rp=VK_NULL_HANDLE; VkFramebuffer fb=VK_NULL_HANDLE;
   Target(uint32_t w_,uint32_t h_,VkFormat f,uint32_t msaa,bool depth,
          uint32_t colors=1,bool clear=false,bool readback=false,AttachmentOps ops={},
          VkImageUsageFlags extraUsage=0):w(w_),h(h_),fmt(f),count(colors){
@@ -233,6 +235,7 @@ struct Target{
       if(ops.loadDepth) depthUsage|=VK_IMAGE_USAGE_TRANSFER_DST_BIT;
       depthImg=makeImage(w,h,VK_FORMAT_D32_SFLOAT,depthUsage,samples,VK_IMAGE_ASPECT_DEPTH_BIT);
     }
+    if(ops.dynamic) return; // Dynamic rendering uses the image view directly.
     rp=pass(clear,ops);
     std::vector<VkImageView> views;
     for(uint32_t i=0;i<count;i++) views.push_back(color[i].view);
@@ -250,7 +253,8 @@ struct Target{
     VkAttachmentDescription ca{}; ca.format=fmt; ca.samples=samples;
     ca.loadOp=clear?VK_ATTACHMENT_LOAD_OP_CLEAR:VK_ATTACHMENT_LOAD_OP_DONT_CARE; ca.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
     ca.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE; ca.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    ca.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED; ca.finalLayout=colorLayout;
+    ca.initialLayout=ops.explicitLayout?colorLayout:VK_IMAGE_LAYOUT_UNDEFINED;
+    ca.finalLayout=colorLayout;
     if(ops.load){
       ca.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;
       ca.initialLayout=colorLayout;
@@ -291,11 +295,12 @@ struct Target{
     return result;
   }
   ~Target(){
-    vkDestroyFramebuffer(C.dev,fb,nullptr); vkDestroyRenderPass(C.dev,rp,nullptr);
+    if(fb) vkDestroyFramebuffer(C.dev,fb,nullptr);
+    if(rp) vkDestroyRenderPass(C.dev,rp,nullptr);
     for(uint32_t i=0;i<count;i++){ freeImage(color[i]); freeImage(resolve[i]); }
     freeImage(depthImg);
   }
-  void begin(VkCommandBuffer cb,VkRenderPass compatible=VK_NULL_HANDLE,const VkRect2D* area=nullptr){
+  void beginPass(VkCommandBuffer cb,VkRenderPass compatible,const VkRect2D* area=nullptr) const{
     VkClearValue clears[9]{};
     uint32_t clearCount=count*(resolve[0].img?2:1);
     if(depthImg.img) clears[clearCount++].depthStencil={1.0f,0};
@@ -303,6 +308,12 @@ struct Target{
     bi.renderPass=compatible?compatible:rp; bi.framebuffer=fb; bi.renderArea=area?*area:VkRect2D{{0,0},{w,h}};
     bi.clearValueCount=clearCount; bi.pClearValues=clears;
     vkCmdBeginRenderPass(cb,&bi,VK_SUBPASS_CONTENTS_INLINE);
+  }
+  void begin(VkCommandBuffer cb,VkRenderPass compatible=VK_NULL_HANDLE,const VkRect2D* area=nullptr){
+    beginPass(cb,compatible,area);
+    viewport(cb);
+  }
+  void viewport(VkCommandBuffer cb) const{
     VkViewport vp{0,0,(float)w,(float)h,0,1}; vkCmdSetViewport(cb,0,1,&vp);
     VkRect2D sc{{0,0},{w,h}}; vkCmdSetScissor(cb,0,1,&sc);
   }
@@ -322,6 +333,7 @@ struct PipeCfg{
   VkDescriptorSetLayout dsl=VK_NULL_HANDLE;
   uint32_t pushBytes=16;
   VkShaderStageFlags pushStages=VK_SHADER_STAGE_FRAGMENT_BIT;
+  VkFormat dynamicColor=VK_FORMAT_UNDEFINED;
 };
 struct Pipeline{ VkPipeline pipe; VkPipelineLayout layout; };
 static Pipeline makePipeline(VkRenderPass rp,const PipeCfg&cfg){
@@ -381,6 +393,12 @@ static Pipeline makePipeline(VkRenderPass rp,const PipeCfg&cfg){
   ci.pInputAssemblyState=&ia; ci.pViewportState=&vp; ci.pRasterizationState=&rs;
   ci.pMultisampleState=&ms; ci.pDepthStencilState=&ds; ci.pColorBlendState=&cb;
   ci.pDynamicState=&dy; ci.layout=P.layout; ci.renderPass=rp; ci.subpass=cfg.subpass;
+  VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+  if(cfg.dynamicColor!=VK_FORMAT_UNDEFINED){
+    rendering.colorAttachmentCount=1;
+    rendering.pColorAttachmentFormats=&cfg.dynamicColor;
+    ci.pNext=&rendering;
+  }
   VK_CHECK(vkCreateGraphicsPipelines(C.dev,VK_NULL_HANDLE,1,&ci,nullptr,&P.pipe));
   return P;
 }
@@ -665,6 +683,7 @@ static bool benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texS
 #include "p1_graphics.h"
 #include "p2.h"
 #include "p2_tiles.h"
+#include "p2_rendering.h"
 #include "p2_schedule.h"
 #include "p3.h"
 #include "p3_common.h"
@@ -815,6 +834,7 @@ int main(int argc,char**argv){
   }
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.pApplicationName="vk-microbench"; app.apiVersion=doP3?p3::api():p1::half()?VK_API_VERSION_1_2:VK_API_VERSION_1_0;
+  if(doP2 && p2::test.renderPasses) app.apiVersion=p2::renderingApi();
   if(doP4) app.apiVersion=p4::api();
   if(doP5) app.apiVersion=p5::api();
   if(doP6) app.apiVersion=p6::api();
@@ -911,6 +931,7 @@ int main(int argc,char**argv){
     dci.pNext=&fp16;
   }
   const char* reason=nullptr;
+  if(doP2 && p2::test.renderPasses) reason=p2::configureRendering(app.apiVersion,dci);
   if(doP3) reason=p3::configure(dci,feats);
   if(doP4) reason=p4::configure(feats);
   if(doP5) reason=p5::configure();

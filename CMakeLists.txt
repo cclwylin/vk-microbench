@@ -20,6 +20,8 @@ if(BUILD_TESTING)
   endif()
   if(VK_MICROBENCH_DEVICE_TESTS)
     find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME capture-rendering COMMAND ${Python3_EXECUTABLE} -B
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/rendering.py $<TARGET_FILE:vk-microbench>)
     add_test(NAME capture-smoke COMMAND ${Python3_EXECUTABLE} -B
              ${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke.py $<TARGET_FILE:vk-microbench>)
     add_test(NAME overlap-readback COMMAND ${Python3_EXECUTABLE} -B

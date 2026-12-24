@@ -33,10 +33,28 @@
 
 **跨批次比對**　simulator 的 `run_id` 沿用 JSON 的 `case_id`。工作範圍為 `[workload_submit, workload_submit + workload_submits)`，`submit_count` 另計整個行程含上傳和驗證讀回的提交總數。先檢查裝置 UUID、驅動、啟用功能、SPIR-V 指紋與工作參數，再解讀 cycle 差異。用 `python3 tools/captures.py new --baseline old --overlap new.csv --baseline-overlap old.csv > diff.csv` 逐案比對。兩份 CSV 均由 `tools/overlap_cycles.py` 產生。圖像與 CS checksum 只做功能檢查，跨驅動的浮點結果可能不同。
 
+### 39 傳統 render pass 與 dynamic rendering
+
+每組固定一個 submit、256×256 RGBA8、單一 sample、同一組 VS／PS，並把 64 次 draw 分配到 1、4、16 或 64 個 pass。每次 draw 以 scissor 寫入相鄰的 4 欄，不重複覆蓋。第一個 pass 清除，其餘讀入前一個 pass 的結果，每個 pass 都 STORE，兩個 pass 間各有一次 color attachment barrier。三條路徑都只做一次初始 layout transition、pipeline 綁定、viewport 和 push constants 設定。
+
+| 路徑 | 範例 | 檢查重點 |
+|---|---|---|
+| 傳統 render pass | `39-renderpass-16` | 使用相容的 CLEAR／LOAD render pass 和 framebuffer |
+| Vulkan 1.3 核心 | `39-dynamic-16` | 啟用 `dynamicRendering`，呼叫核心入口 |
+| KHR 擴充 | `39-dynamic-khr-16` | Vulkan 1.2 以上，明確啟用 `VK_KHR_dynamic_rendering` 並呼叫 KHR 入口 |
+
+```sh
+python3 tools/p2.py --boundaries --id 39 --run --verify --require-all --out rendering-checks
+python3 tools/captures.py rendering-checks > rendering.csv
+```
+
+- 先確認 12 案的 `image_checksum`、`spirv_hashes` 和覆蓋像素一致。功能不支援時回傳 77，不會退回其他路徑。
+- 擷取時省略 `--verify`。固定 N，比較 `39-dynamic-khr-N` 和 `39-renderpass-N` 的工作批次 cycle 差，再與核心入口交叉核對。兩個 dynamic 入口可能落到同一套實作。
+- 另看前端停頓、batch 切分、tile load／store bytes 與 barrier 等待。跨 N 的差異包含資料保留與同步成本，不能全部歸因於 begin／end 指令。GPU trace 無法單獨推算 CPU 建立物件的開銷。
+
 ### 後續可做的圖形對照
 
-- **Dynamic rendering**　先用相同的 256² RGBA8、全螢幕 draw、load／store 與同步範圍，比較傳統 render pass 與 Vulkan 1.3 的 `vkCmdBeginRendering`。量測前核對影像與 barrier，接著觀察前端命令、tile load／store 和 batch 切分。這條路徑尚未實作。
-- **各向異性過濾**　現有 texel 可設定 `--aniso`。若要比較實際 tap 數，下一步是加入固定 UV 梯度比的變體，逐級掃描上限並核對 sampler counter。只改上限無法保證取樣器增加 tap 數。
+現有 texel 可設定 `--aniso`。若要比較實際 tap 數，下一步是加入固定 UV 梯度比的變體，逐級掃描上限並核對 sampler counter。只改上限無法保證取樣器增加 tap 數。
 
 ### P0 執行入口
 
@@ -80,8 +98,19 @@ python3 tools/p1.py --run --verify --require-all --out p1-checks
 ### P1 額外邊界掃描
 
 - **14 分支比例**　`--test p1 --op 14-prefix-7 --wave-size 32` 讓每組前 7 個 lane 走第一條路徑。對每個寬度 W，從 0、1、W/2、W−1、W 開始看 active lane、branch 與發射週期。N 可取 0 到 W，五種寬度共 129 組參數。邏輯分組無法指定實體 subgroup 寬度，請搭配 ISA 檢查編譯器是否改用 predication。
-- **19 原子競爭**　`19-ssbo-fan-N` 和 `19-shared-fan-N` 讓相鄰 N 個 lane 共用同一計數器，N 可選 1、2、4、8、16、32、64。兩種記憶體共 14 組參數，每組維持 131072 次 atomic add，觀察序列化與 replay。指定的 N 不受 `--wave-size` 影響。
-- 這些選用組合包含對照端點，未加入固定清單。掃多種 wave 寬度時，把寬度寫進 `--case-id` 和檔名，例如 `14-prefix-7-w32`。
+- **18 Shared memory**　`18-strideN` 逐一掃描 0 到 33 個 32-bit word。每個 workgroup 有 64 個 lane，每個 lane 從 `lane × N` 開始連讀 32 個 word，共用 8448 bytes。0 可觀察同址廣播，15／16／17 和 31／32／33 可觀察對齊與錯開時的差異。依 simulator 的 bank 數、bank 寬度、實際發射群組與 replay counter 判斷衝突。
+- **19 原子競爭**　`19-ssbo-fan-N` 和 `19-shared-fan-N` 讓相鄰 N 個 lane 共用計數器，逐一掃 1 到 64，共 128 組。每組維持 131072 次 atomic add。SSBO 按整個 dispatch 的 4096 個 lane 分組，shared 在每 64 個 lane 重新分組。N=7 時 shared 每組有 9 個滿載計數器和 1 個單 lane 計數器，核對 `full_counters_per_scope` 與 `tail_lanes` 可以辨識尾組效應。
+- **46／63／78 Subgroup**　46 比較 31 輪 XOR shuffle 與 shared 交換。63 比較 ballot 壓縮和逐 lane 原子操作。78 比較 subgroup 部分和與兩種 shared reduction tree。讀取 `subgroup_size` 核對裝置寬度。63 和 78 還包含壓縮或歸約收尾，不能把總 cycle 當成單一 subgroup 指令延遲。
+
+```sh
+python3 tools/p1.py --boundaries --id 14 --wave-size 32 --run --verify --out masks-w32
+python3 tools/p1.py --boundaries --id 18 --id 19 --run --verify --out memory-checks
+python3 tools/p3.py --id 46
+python3 tools/p4.py --id 63
+python3 tools/p5.py --id 78
+```
+
+`--boundaries` 搭配預設的 full profile。不同 wave 寬度請分目錄，避免重用同名 manifest。P1 全部寬度的 129 組分支、34 組 stride 和 128 組 fan-in 共 291 組，其中 8 個 stride 名稱也在固定清單。P2 另有 12 組渲染對照。相較於先前可用參數，本次增加 26 個 stride、114 個 fan-in 和 12 個渲染設定，共 152 組。原有 707 案維持不變。
 
 ### P2 執行入口
 

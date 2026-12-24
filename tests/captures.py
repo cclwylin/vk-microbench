@@ -42,6 +42,8 @@ class Captures(unittest.TestCase):
     def test_join_by_case_and_missing_metrics(self):
         self.manifest(self.new, "renamed", case_id="a", verified=False, queue_family=0,
                       submit_count=4, workload_submits=2, image_checksum=0, compute_checksum=123,
+                      rendering_path="dynamic-khr", passes=4, subgroup_size=16, stride_words=31,
+                      fan_in=7, tail_lanes=1,
                       spirv_hash_algorithm="fnv1a64-le", spirv_hashes=["ff"],
                       enabled_extensions=["ext1", "ext2"], enabled_instance_extensions=[])
         self.manifest(self.new, "b")
@@ -62,6 +64,9 @@ b,1,2,VS,0,20,25,
         self.assertEqual((a["case_id"], a["manifest"]), ("a", "renamed.json"))
         self.assertEqual((a["verified"], a["queue_family"]), ("false", "0"))
         self.assertEqual((a["image_checksum"], a["compute_checksum"]), ("0", "123"))
+        self.assertEqual([a[k] for k in ("rendering_path", "passes", "subgroup_size",
+                                         "stride_words", "fan_in", "tail_lanes")],
+                         ["dynamic-khr", "4", "16", "31", "7", "1"])
         self.assertEqual(a["spirv_hash_algorithm"], "fnv1a64-le")
         self.assertEqual(json.loads(a["spirv_hashes"]), ["ff"])
         self.assertEqual(a["enabled_instance_extensions"], "[]")

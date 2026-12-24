@@ -55,6 +55,30 @@ def check_catalog(exe):
         runner(0, exe, "--timeout", limit, failure="positive finite")
 
 
+def check_boundaries(exe):
+    p1 = runner(1, exe, "--boundaries")
+    p2 = runner(2, exe, "--boundaries", "--id", "39", "--profile", "full")
+    for cmd in p1 + p2:
+        name = value(cmd, "--op")
+        assert name == value(cmd, "--case-id") == Path(value(cmd, "--json")).stem
+        assert ("--wave-size" in cmd) == name.startswith(("14-", "19-"))
+    assert [value(cmd, "--op") for cmd in p1] == (
+        [f"14-prefix-{n}" for n in range(33)] + [f"18-stride{n}" for n in range(34)] +
+        [f"19-{memory}-fan-{n}" for memory in ("ssbo", "shared") for n in range(1, 65)])
+    assert [value(cmd, "--op") for cmd in p2] == [
+        f"39-{mode}-{n}" for n in (1, 4, 16, 64) for mode in ("renderpass", "dynamic", "dynamic-khr")]
+    for wave in (4, 8, 16, 32, 64):
+        prefix = runner(1, exe, "--boundaries", "--id", "14", "--wave-size", str(wave))
+        assert len(prefix) == wave + 1 and value(prefix[-1], "--op") == f"14-prefix-{wave}"
+        assert all(value(cmd, "--wave-size") == str(wave) for cmd in prefix)
+    assert runner(1, exe, "--boundaries", "--id", "19", "--id", "18") == p1[33:]
+    for suite, invalid in ((1, "15"), (2, "38")):
+        runner(suite, exe, "--boundaries", "--id", invalid, failure="--boundaries accepts only")
+        for profile in ("smoke", "trace"):
+            runner(suite, exe, "--boundaries", "--profile", profile, failure="--profile full")
+    runner(3, exe, "--boundaries", failure="unrecognized arguments")
+
+
 FAKE = '''#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
@@ -115,9 +139,13 @@ def check_execution(tmp):
     runner(1, exe, *run, "--require-all", mode="skip", failure="passed 1, skipped 1")
     assert not (tmp / "14-half.json").exists()
     runner(1, exe, *run, "--out", str(tmp / "mixed"), mode="skip")
+    checked = runner(2, exe, "--run", "--boundaries", "--verify", "--out", str(tmp / "p2"))
+    assert len(checked) == 12 and all("--verify" in cmd for cmd in checked)
+    assert len(list((tmp / "p2").glob("*.json"))) == 12
 
 
 if __name__ == "__main__":
     check_catalog(sys.argv[1])
+    check_boundaries(sys.argv[1])
     with tempfile.TemporaryDirectory() as directory:
         check_execution(Path(directory))

@@ -93,6 +93,7 @@ struct ComputeJob{
         for(uint32_t i=0;i<4096;i++) input[i]=((i+1)<<6)|(i%64);
         outputWords=4097;
         m.field("ballot",t.b); m.field("kept",t.a==0?512:t.a==3?4096:2048);
+        if(t.b) m.field("subgroup_size",width);
         return t.b?module(kP4Ballot):module(kP4Compact);
       case 64:
         outputWords=8192;

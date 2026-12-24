@@ -85,6 +85,11 @@ def compute(name, row):
         assert sorted(steps) == ([64]*64 if "uniform" in name else [16]*32 + [112]*32)
     if topic == 78:
         assert row["subgroup"] == name.endswith("subgroup")
+        if row["subgroup"]:
+            width = row["subgroup_size"]
+            assert width > 0 and width & (width - 1) == 0
+        else:
+            assert "subgroup_size" not in row
         assert row["inputs_per_group"] == int(name.split("-")[1])
     if topic == 79:
         assert row["lookahead"] == int(name.split("-")[-1])

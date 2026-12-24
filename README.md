@@ -2,7 +2,7 @@
 
 [Maintainer handover / 維護交接](handover.md) · [Simulator test plan / 測試計畫](plan.md)
 
-Offscreen Vulkan micro-benchmarks. Most workloads use Vulkan 1.0. Selected P1, P3, P4 and P5 cases require newer device features. P6 requires ray tracing support. The default sweep measures three rates:
+Offscreen Vulkan micro-benchmarks. Most workloads use Vulkan 1.0. Selected P1–P5 cases require newer device features. P6 requires ray tracing support. The default sweep measures three rates:
 
 - **triangle rate** (Mtri/s): tiny triangles on a grid, trivial shaders,
   no depth/blend. Sweep: topology `list` (3 verts/tri) vs `strip`
@@ -51,6 +51,8 @@ Debian/Ubuntu: `sudo apt install libvulkan-dev glslang-tools mesa-vulkan-drivers
 The P0–P6 catalogs contain **707 fixed cases across 96 topics**. For
 multi-frame captures, start with [P4 topic 57](#p4-simulator-workloads)
 and compare each 32-frame batch against its serialized control.
+For finer sweeps see [lane masks and memory](#optional-lane-and-memory-sweeps)
+and [dynamic rendering](#render-pass-and-dynamic-rendering).
 
 ### Choosing a capture
 
@@ -319,23 +321,51 @@ Without readback it is null. Both modes leave `results` empty.
 - Inspect the generated ISA and simulator counters to confirm actual register
   use, branch execution, eviction and hardware instruction selection.
 
-### Optional lane and atomic sweeps
+### Optional lane and memory sweeps
+
+`--boundaries` selects a separate matrix in the P1 and P2 runners. It uses
+the default full profile and accepts repeated `--id` filters. Commands are
+printed unless `--run` is present. Use fresh output directories, including
+one per logical wave width. Omit `--verify` for simulator captures.
 
 ```sh
+python3 tools/p1.py --boundaries --id 14 --wave-size 32 --run --verify --out masks-w32
+python3 tools/p1.py --boundaries --id 18 --id 19 --run --verify --out memory-checks
 ./build/vk-microbench --test p1 --op 14-prefix-7 --wave-size 32 \
   --case-id 14-prefix-7-w32 --json 14-prefix-7-w32.json
-./build/vk-microbench --test p1 --op 19-ssbo-fan-8 --verify
-./build/vk-microbench --test p1 --op 19-shared-fan-8 --verify
+./build/vk-microbench --test p1 --op 18-stride31 --verify
+./build/vk-microbench --test p1 --op 19-shared-fan-7 --verify
 ```
 
-For `14-prefix-N`, the first N lanes of each logical wave take the first
-branch. Sweep 0 through the chosen wave width, including both endpoints.
-The other lanes take a different 64-step arithmetic chain. Inspect ISA for
-predication and compiler simplification. Use distinct case IDs across widths.
-For `19-ssbo-fan-N` and `19-shared-fan-N`, N adjacent lanes share a counter.
-Choose 1, 2, 4, 8, 16, 32 or 64 independently of `--wave-size`. Each run
-issues 4096 × 32 atomic adds. These explicit ops stay outside `--list-p1`
-and the fixed 707-case matrix.
+| Op | Sweep | How to read the result |
+|---|---|---|
+| `14-prefix-N` | 0..W, inclusive | The first N lanes in each logical group of W take one 64-step chain, the rest take another. Check ISA for predication and simplification. |
+| `18-strideN` | 0..33 words | Each lane sums 32 shared words starting at `lane × N`. Zero is a broadcast control. Compare 15/16/17 and 31/32/33 with bank conflict and replay counters. |
+| `19-ssbo-fan-N`, `19-shared-fan-N` | 1..64 lanes | Each N adjacent lanes share a counter. Each run performs 4096 × 32 atomic adds independently of the logical wave size. |
+
+For atomics the SSBO scope spans the dispatch (4096 lanes), while shared
+counters restart in each 64-lane workgroup. With N=7 the shared case has
+nine full counters and a final one with a single lane. The manifest records
+`scope_lanes`, `full_counters_per_scope` and `tail_lanes`. Keep these partial
+groups in mind when interpreting serialization.
+
+P1 prints 195 commands at the default width of 32. Sweeping all five
+widths for topic 14 once and the memory topics once yields 129 masks,
+34 strides and 128 atomic configurations. Eight strides also occur in
+the 196 fixed P1 presets. Use distinct case IDs when combining different
+widths into one directory.
+
+The existing subgroup controls can be selected directly.
+
+```sh
+python3 tools/p3.py --id 46  # shuffle XOR and shared exchange
+python3 tools/p4.py --id 63  # ballot compaction and per-lane atomics
+python3 tools/p5.py --id 78  # subgroup subtotals and two shared reduction trees
+```
+
+Read `subgroup_size` in topic 46 and the ballot/subgroup variants of 63
+and 78. It is the device-reported width. Topics 63 and 78 include the
+compaction or reduction work around the subgroup operations.
 
 ## P2 simulator workloads
 
@@ -383,6 +413,40 @@ On a single universal queue, four topic 33 cases and two topic 37 cases skip.
 Use `--require-all` to fail the run on any skip. Cross-family output buffers use
 concurrent sharing. Queue availability alone cannot establish physical engine
 concurrency.
+
+### Render pass and dynamic rendering
+
+```sh
+python3 tools/p2.py --boundaries --id 39 --run --verify --out rendering-checks
+python3 tools/captures.py rendering-checks > rendering.csv
+./build/vk-microbench --test p2 --op 39-renderpass-16 --json classic.json
+./build/vk-microbench --test p2 --op 39-dynamic-16 --json core.json
+./build/vk-microbench --test p2 --op 39-dynamic-khr-16 --json khr.json
+```
+
+The 12 cases pair three paths at N = 1, 4, 16 and 64 passes. Compare
+paths at a fixed N. All three use the same two shaders, one queue submit,
+a 256×256 single-sample RGBA8 attachment and 64 fullscreen draws, each
+scissored to a distinct four-column strip. The initial explicit layout
+transition, pipeline bind, push constants and viewport are set once.
+The first pass clears, subsequent passes load, and every pass stores.
+One color attachment barrier separates adjacent passes. Increasing N
+also increases load/store and synchronization work.
+
+| Op | Vulkan commands | Requirements |
+|---|---|---|
+| `39-renderpass-N` | `vkCmdBeginRenderPass` / `vkCmdEndRenderPass` | Traditional render pass and framebuffer |
+| `39-dynamic-N` | `vkCmdBeginRendering` / `vkCmdEndRendering` | Vulkan 1.3 and `dynamicRendering` |
+| `39-dynamic-khr-N` | `vkCmdBeginRenderingKHR` / `vkCmdEndRenderingKHR` | Vulkan 1.2+, `VK_KHR_dynamic_rendering` and `dynamicRendering` |
+
+An unavailable path returns 77. The runner reports skips and accepts
+`--require-all` to require all three paths. Dynamic paths create no render
+pass or framebuffer. Both API spellings may reach the same driver code.
+`--verify` adds one readback, checks each pixel against the expected
+gradient and records `image_checksum`. The `capture-rendering` test compares
+checksums and shader hashes across all supported paths. CI requires all
+12 via `VK_MICROBENCH_REQUIRE_RENDERING=1`. Compare frontend stalls, tile
+traffic and batch cycles on the simulator, excluding setup and readback.
 
 ## P3 simulator workloads
 

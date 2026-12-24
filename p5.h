@@ -12,6 +12,7 @@ struct Case{
   uint32_t a,b,c;
 };
 static Case test{};
+static uint32_t subgroupSize=0;
 
 static std::vector<Case> cases(){
   std::vector<Case> all;
@@ -80,6 +81,7 @@ static const char* configure(){
     VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     props.pNext=&sg;
     vkGetPhysicalDeviceProperties2(C.phys,&props);
+    subgroupSize=sg.subgroupSize;
     constexpr auto ops=VK_SUBGROUP_FEATURE_BASIC_BIT|VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     if(!(sg.supportedStages&VK_SHADER_STAGE_COMPUTE_BIT) || (sg.supportedOperations&ops)!=ops)
       return "compute subgroup arithmetic unavailable";

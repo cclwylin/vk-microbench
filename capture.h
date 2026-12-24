@@ -105,6 +105,7 @@ static void recordDevice(uint32_t api,const VkDeviceCreateInfo& info){
     switch(next->sType){
 #define FEATURE(type,structure,member) case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_##type: \
       add(#member,reinterpret_cast<const VkPhysicalDevice##structure*>(next)->member); break
+      FEATURE(DYNAMIC_RENDERING_FEATURES,DynamicRenderingFeatures,dynamicRendering);
       FEATURE(SHADER_FLOAT16_INT8_FEATURES,ShaderFloat16Int8Features,shaderFloat16);
       FEATURE(SHADER_CLOCK_FEATURES_KHR,ShaderClockFeaturesKHR,shaderDeviceClock);
       FEATURE(SUBGROUP_SIZE_CONTROL_FEATURES,SubgroupSizeControlFeatures,computeFullSubgroups);

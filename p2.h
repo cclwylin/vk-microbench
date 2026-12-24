@@ -7,6 +7,7 @@ using baseline::Manifest;
 using baseline::module;
 using std::to_string;
 
+enum class Rendering { renderpass, core, khr };
 enum class Queue { single, dual, compute, transfer };
 enum class Sync { none, vs, ps, all, readVS, readPS, semaphore };
 enum class Mix { alu, memory, texture };
@@ -24,6 +25,8 @@ struct Case{
   bool reverse=false,split=false;
   uint32_t leg=0,pattern=0,samples=1;
   bool spread=false,load=false,discard=false,transient=false;
+  uint32_t renderPasses=0;
+  Rendering rendering=Rendering::renderpass;
 };
 static Case test{};
 
@@ -94,9 +97,25 @@ static std::vector<Case> cases(){
   return all;
 }
 
+static const char* renderingName(Rendering path){
+  return path==Rendering::core?"dynamic":path==Rendering::khr?"dynamic-khr":"renderpass";
+}
+
 static bool select(){
   for(auto& c:cases()) if(c.name==baseline::opt.op){test=c; return true;}
-  return baseline::fail("use --list-p2 to select a P2 --op");
+  // Opt-in controls keep the original 82-case catalog intact.
+  for(auto path:{Rendering::renderpass,Rendering::core,Rendering::khr}){
+    for(uint32_t passes:{1u,4u,16u,64u}){
+      std::string op="39-"+std::string(renderingName(path))+"-"+to_string(passes);
+      if(op==baseline::opt.op){
+        test={39,op};
+        test.renderPasses=passes;
+        test.rendering=path;
+        return true;
+      }
+    }
+  }
+  return baseline::fail("use --list-p2 for presets or 39-{renderpass,dynamic,dynamic-khr}-{1,4,16,64}");
 }
 
 // Producer queue topology is part of the experiment. Never silently alias
@@ -134,10 +153,11 @@ static bool configure(const std::vector<VkQueueFamilyProperties>& props,
 
 static bool schedule(Manifest& m);
 static bool tiles(Manifest& m);
+static bool renderBoundaries(Manifest& m);
 static bool run(){
   Manifest m;
   m.field("topic",test.id);
-  bool ok=test.id<38?schedule(m):tiles(m);
+  bool ok=test.renderPasses?renderBoundaries(m):test.id<38?schedule(m):tiles(m);
   if(!ok) return baseline::fail("P2 workload or output check failed");
   return m.write();
 }

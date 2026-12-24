@@ -50,6 +50,7 @@ struct Job{
         words=groupsX;
         input=baseline::inputData(groupsX*a,false);
         m.field("inputs_per_group",a); m.field("subgroup",b==2);
+        if(b==2) m.field("subgroup_size",subgroupSize);
         return b==0?module(kP5Halve):b==1?module(kP5Stride):module(kP5Subgroups);
       case 79:
         input=baseline::inputData(words*64,false);

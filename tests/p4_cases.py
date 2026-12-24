@@ -77,6 +77,11 @@ with tempfile.TemporaryDirectory() as tmp:
             assert row["tail_lanes"] == 1 + (row["local_size"]-1) % row["subgroup_size"]
         if topic == 63:
             assert row["ballot"] == name.endswith("-ballot")
+            if row["ballot"]:
+                width = row["subgroup_size"]
+                assert width > 0 and width & (width - 1) == 0
+            else:
+                assert "subgroup_size" not in row
             assert row["kept"] == {"eighth": 512, "half": 2048, "even": 2048, "all": 4096}[name.split("-")[1]]
         if topic == 64:
             assert row["atomic_adds"] == 131072 and row["use_old"] == name.endswith("-use")

@@ -163,9 +163,30 @@ def run_cases(suite, opts, cases):
             raise SystemExit(1)
 
 
+def boundary_names(suite, opts):
+    # Optional parameter sweeps stay outside the fixed --list-pN catalogs.
+    if suite == "p1":
+        for n in range(opts.wave_size + 1):
+            yield f"14-prefix-{n}"
+        for n in range(34):
+            yield f"18-stride{n}"
+        for memory in ("ssbo", "shared"):
+            for n in range(1, 65):
+                yield f"19-{memory}-fan-{n}"
+    elif suite == "p2":
+        for passes in (1, 4, 16, 64):
+            for path in ("renderpass", "dynamic", "dynamic-khr"):
+                yield f"39-{path}-{passes}"
+
+
 def main(suite, first, last, description):
     parser = argparse.ArgumentParser(description=description)
     add_options(parser, suite, first, last)
+    boundary_ids = {"p1": (14, 18, 19), "p2": (39,)}.get(suite)
+    if boundary_ids:
+        topics = ", ".join(map(str, boundary_ids))
+        parser.add_argument("--boundaries", action="store_true",
+                            help=f"sweep optional parameters for topics {topics} (full profile only)")
     if suite == "p3":
         parser.add_argument("--offsets-dir", type=Path,
                             help="read per-case byte offsets from NAME.txt for topics 50 and 51")
@@ -173,10 +194,17 @@ def main(suite, first, last, description):
         parser.add_argument("--wave-size", type=int, choices=(4, 8, 16, 32, 64), default=32,
                             help="logical lane group for divergence and atomic presets")
     opts = parser.parse_args()
-    try:
-        names = subprocess.check_output([opts.bin, "--list-" + suite], text=True).splitlines()
-    except (OSError, subprocess.CalledProcessError) as exc:
-        parser.error(f"cannot list {suite} cases: {exc}")
+    if boundary_ids and opts.boundaries:
+        if opts.profile != "full":
+            parser.error("--boundaries requires --profile full")
+        if opts.id and not set(opts.id).issubset(boundary_ids):
+            parser.error(f"--boundaries accepts only these topic IDs: {topics}")
+        names = list(boundary_names(suite, opts))
+    else:
+        try:
+            names = subprocess.check_output([opts.bin, "--list-" + suite], text=True).splitlines()
+        except (OSError, subprocess.CalledProcessError) as exc:
+            parser.error(f"cannot list {suite} cases: {exc}")
     if (not names or len(names) != len(set(names)) or
             any(not name[:2].isdecimal() or not first <= int(name[:2]) <= last for name in names)):
         parser.error(f"missing, invalid or duplicate {suite} names")

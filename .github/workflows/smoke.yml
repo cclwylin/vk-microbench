@@ -15,6 +15,7 @@ jobs:
       VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
       VK_LAYER_ENABLES: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
       LP_NUM_THREADS: 2
+      VK_MICROBENCH_REQUIRE_RENDERING: "1"
     steps:
       - uses: actions/checkout@v4
         with:

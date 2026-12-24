@@ -88,14 +88,22 @@ static bool select(){
     }
     return baseline::fail("14-prefix-N requires 0 <= N <= --wave-size");
   }
+  if(op.rfind("18-stride",0)==0){
+    // shared.comp reads through word 63*stride+31 in a 64*33-word tile.
+    for(uint32_t n=0;n<=33;n++) if(op=="18-stride"+to_string(n)){
+      selected={18,op,n};
+      return true;
+    }
+    return baseline::fail("shared stride must be an integer from 0 to 33 words");
+  }
   for(uint32_t shared:{0u,1u}){
     std::string prefix=shared?"19-shared-fan-":"19-ssbo-fan-";
     if(op.rfind(prefix,0)!=0) continue;
-    for(uint32_t n=1;n<=64;n*=2) if(op==prefix+to_string(n)){
+    for(uint32_t n=1;n<=64;n++) if(op==prefix+to_string(n)){
       selected={19,op,n,shared};
       return true;
     }
-    return baseline::fail("atomic fan-in must be a power of two from 1 to 64");
+    return baseline::fail("atomic fan-in must be an integer from 1 to 64");
   }
   return baseline::fail("use --list-p1 to select a P1 --op");
 }
@@ -123,10 +131,16 @@ struct Compute{
       case 16: x=128; outputWords=8192; words=a*8192; m.field("planes",a);
                m.field("loads_per_lane",256); break;
       case 17: words=4096/a*b*1024; m.field("lines_per_page",a); m.field("page_stride",b); break;
-      case 18: m.field("stride_words",a); break;
-      case 19:
+      case 18:
+        m.field("stride_words",a); m.field("stride_bytes",4*a);
+        m.field("loads_per_lane",32); m.field("shared_bytes",64*33*4); break;
+      case 19:{
         clear=!b;
-        m.field("fan_in",a); m.field("atomic_adds",4096*32); break;
+        const uint32_t scope=b?local:x*local;
+        m.field("fan_in",a); m.field("atomic_adds",x*local*32);
+        m.field("scope_lanes",scope); m.field("full_counters_per_scope",scope/a);
+        m.field("tail_lanes",scope%a); break;
+      }
       case 20: m.field("barriers",a); m.field("skew",b); break;
     }
     if(words){
@@ -208,7 +222,13 @@ struct Compute{
           break;
         case 17: expected=input[(i/a)*b*1024+(i%a)*16]; break;
         case 18: expected=32*lane*a+528; break;
-        case 19: expected=b?(lane<64/a?a*32:0):(i<4096/a?a*32:0); break;
+        case 19:{
+          // Shared counters restart per workgroup. SSBO counters can span
+          // workgroups. The final counter may have a partial group.
+          const uint32_t scope=b?local:x*local, first=(b?lane:i)*a;
+          if(first<scope) expected=32*std::min(a,scope-first);
+          break;
+        }
         case 20:
           expected=i;
           for(int j=0;j<(b?(lane<32?32:96):64);j++) expected=expected*1664525u+1013904223u;

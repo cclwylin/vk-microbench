@@ -16,7 +16,9 @@ else:
 FIELDS = ("test topic op mode verified device device_uuid driver_version queue_family "
           "workload_submit workload_submits submit_count spirv_hash_algorithm spirv_hashes "
           "enabled_features enabled_extensions enabled_instance_extensions working_set_bytes "
-          "logical_wave first_branch_lanes fan_in image_checksum compute_checksum color_checksum").split()
+          "rendering_path passes draws_per_pass inter_pass_barriers subgroup_size logical_wave "
+          "first_branch_lanes stride_words loads_per_lane fan_in scope_lanes full_counters_per_scope "
+          "tail_lanes atomic_adds image_checksum compute_checksum color_checksum").split()
 METRICS = "batch_cycles observed_pairs overlapping_pairs max_overlap_pct".split()
 
 

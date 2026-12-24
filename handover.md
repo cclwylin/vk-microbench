@@ -7,7 +7,7 @@
 ## 本次交付
 
 - 以 `c106401` 為基準。`3c04828` 修正 P6 的加速結構更新、alpha 邊界與逐輪驗證。`f08ae3f` 加入擷取資訊、runner profiles、讀回檢查、P1 選用參數、批次比較與 CI。
-- P0–P6 保留 **96 個主題、707 組固定設定**。額外的 143 組 P1 參數含對照端點，不計入固定清單。
+- P0–P6 保留 **96 個主題、707 組固定設定**。選用的 `--boundaries` 可掃描 [P1 分支與記憶體](plan.md#p1-額外邊界掃描) 和 [P2 渲染路徑](plan.md#39-傳統-render-pass-與-dynamic-rendering)。
 - 七份 runner 的 `full` 合計 707 案，`trace` 每題取第一案共 96 案，`smoke` 選 17 案。P0 的記憶體預設上限在 smoke 為 4 KiB，其餘為 16 MiB。每份 runner 只跑所屬階段。
 
 ## 先驗證功能
@@ -96,16 +96,37 @@ Linux Lavapipe，Mesa 26.2.2-2，LLVM 21.1.8，Khronos validation layer 1.4.309�
 | P6 | 89–96 | 31/31 | 仍需在目標 RT 硬體或 simulator 複核 |
 | **總計** | **01–96** | **697/707** | **10 案因裝置能力跳過** |
 
-另外確認 smoke 17/17、trace 96/96、選用的 P1 參數 143/143，及 137 個內嵌模組通過 `spirv-val`。Pixel 讀回檢查 RGBA8 的各通道。Overlap 會比對同一批各幀的圖像和 CS buffer，跨驅動浮點結果可能不同。這些 checksum 不能證明有跨幀重疊。
+另已確認 smoke 17/17 和 trace 96/96。137 個內嵌模組均通過 `spirv-val`。Pixel 讀回檢查 RGBA8 的各通道。Overlap 會比對同一批各幀的圖像和 CS buffer，跨驅動浮點結果可能不同。這些 checksum 不能證明有跨幀重疊。
+
+### 邊界測項回歸
+
+```sh
+python3 tools/p1.py --boundaries --id 18 --id 19 --run --verify --out memory-checks
+python3 tools/p2.py --boundaries --run --verify --require-all --out render-checks
+VK_MICROBENCH_REQUIRE_RENDERING=1 ctest --test-dir build -R '^capture-rendering$' --output-on-failure
+```
+
+Mesa 26.2.2 搭配同步驗證已通過以下功能檢查。分支比例按邏輯寬度分目錄，固定清單與選用掃描分批記錄。
+
+| 項目 | 通過／執行 | 判讀 |
+|---|---:|---|
+| 14 分支比例 | 129/129 | 邏輯寬度 4、8、16、32、64，兩個端點都包含 |
+| 18 shared stride | 34/34 | 0–33 words，含原清單的 8 案 |
+| 19 同址原子操作 | 128/128 | shared 和 SSBO 各掃 1–64，含非整除尾組 |
+| 39 渲染邊界 | 12/12 | 三條路徑各 1、4、16、64 個 pass。RGBA8 checksum 均為 931548613。關閉讀回後各一個 submit |
+| 46、63、78 subgroup 對照 | 20/20 | shuffle、ballot、reduction 及其對照，該裝置回報 subgroup 寬度 8 |
+
+啟用 `--require-all` 後，缺少任何一條路徑都會失敗。若只跑已支援的路徑，請移除該選項並記錄跳過的項目。
 
 ## 接手修改時
 
 | 工作 | 入口與注意事項 |
 |---|---|
 | 新增固定測項 | P0 清單在 `tools/p0.py`，P1–P6 清單在各自的 `pN.h`。同步更新 `tests/`、`tests/profiles.py`、README 和 plan。保留舊 case ID。 |
-| 掃描 SIMT 與原子競爭 | `14-prefix-N` 的 N 從 0 到邏輯 wave 寬度，跨寬度時把寬度寫入 `--case-id`。邏輯寬度不會指定實體 subgroup。`19-ssbo-fan-N` 和 `19-shared-fan-N` 的 N 取 1 到 64 的二次方。 |
+| 掃描 SIMT 與原子競爭 | `14-prefix-N` 的 N 從 0 到邏輯 wave 寬度，跨寬度時把寬度寫入 `--case-id`。邏輯寬度不會指定實體 subgroup。`19-ssbo-fan-N` 和 `19-shared-fan-N` 的 N 可取 1 到 64 的每個整數。 |
+| 比較渲染路徑 | `p2_rendering.h` 處理傳統、核心與 KHR 入口。新增設定時同步維護 `p2.h`、`tools/presets.py` 和 `tests/rendering.py`。 |
 | 調整擷取資訊 | `capture.h` 集中計數與記錄 feature。新增提交沿用 `capture::submit`，新增 feature 同步更新 `recordDevice`。索引與 runner 檢查在 `tools/captures.py`、`tools/presets.py`。 |
 | 修改 shader | 執行 `./regen_shaders.sh` 後檢查各 header 和 `shaders.sha256`。本機 glslang 15.2.0 重建 P6 會有位元組差異，本次保留既有 P6 header。`--check` 核對已登記的檔案雜湊，沒有重編 GLSL。 |
 | 修改 P6 | 先看 `p6_rt.h` 和 `tests/p6_cases.py`。92／95 要保留同一平移量以避開三角形共邊。94 更新 BLAS 後還要更新 TLAS。`94-animated` 在一個 workload submit 中做八輪更新和追蹤，每輪都要驗證。 |
 
-優先在支援相關功能的裝置重跑 P2 的 33、37 與 P4 的 72。接著依 [圖形對照計畫](plan.md#後續可做的圖形對照) 評估 dynamic rendering 和固定 UV 梯度的各向異性過濾，這兩組延伸尚未實作。
+優先在支援相關功能的裝置重跑 P2 的 33、37 與 P4 的 72。接著用 simulator 比較相同 pass 數的三種渲染路徑。固定 UV 梯度的各向異性過濾仍是[後續項目](plan.md#後續可做的圖形對照)。
