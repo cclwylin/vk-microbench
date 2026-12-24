@@ -33,6 +33,26 @@
 
 **跨批次比對**　simulator 的 `run_id` 沿用 JSON 的 `case_id`。工作範圍為 `[workload_submit, workload_submit + workload_submits)`，`submit_count` 另計整個行程含上傳和驗證讀回的提交總數。先檢查裝置 UUID、驅動、啟用功能、SPIR-V 指紋與工作參數，再解讀 cycle 差異。用 `python3 tools/captures.py new --baseline old --overlap new.csv --baseline-overlap old.csv > diff.csv` 逐案比對。兩份 CSV 均由 `tools/overlap_cycles.py` 產生。圖像與 CS checksum 只做功能檢查，跨驅動的浮點結果可能不同。
 
+### CI 與 C-model 單案執行
+
+同一支程式可直接切換負載。以下指令都不計時，適合先驗證離屏渲染、單一 shader 階段及緩衝區讀回。
+
+```sh
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+bin=./build/vk-microbench
+"$bin" --profile smoke --test pixel --verify --json pixel.json
+"$bin" --profile smoke --test stage --op vs --vertices 96 --iterations 4
+"$bin" --profile smoke --test stage --op ps --width 64 --height 16
+"$bin" --profile smoke --test stage --op cs --groups 2 --local-size 32 --verify
+"$bin" --profile smoke --test memory --op chase --kib 4 --steps 32 --verify
+"$bin" --profile smoke --test overlap --frames 3 --iterations 2 --verify
+"$bin" --profile full --test pixel --no-sweep --fixed-passes 1
+```
+
+執行檔的 `smoke` 提供小型預設值，明確指定的參數優先，順序不影響負載。VS 可取原有 64×64 網格的前 3 至 24576 個頂點，須為 3 的倍數。PS 可獨立調整 render target。對照 CS 時，用 `groups_x × local_size` 核對 invocations。完整大小的圖形負載須保留 `--fixed-passes` 才能略過校準與計時。
+
+Python runner 的 profile 用於挑選案例。P1–P6 維持固定尺寸。單案可用 `python3 tools/p0.py --case 05-cs-32 --run --verify --timeout 90 --out cs-check`。選用掃描可用 `python3 tools/p2.py --boundaries --case 39-dynamic-khr-16`。精確選案使用預設 full，不與 `--id` 並用。`--case-id` 只負責標記輸出。
+
 ### 39 傳統 render pass 與 dynamic rendering
 
 每組固定一個 submit、256×256 RGBA8、單一 sample、同一組 VS／PS，並把 64 次 draw 分配到 1、4、16 或 64 個 pass。每次 draw 以 scissor 寫入相鄰的 4 欄，不重複覆蓋。第一個 pass 清除，其餘讀入前一個 pass 的結果，每個 pass 都 STORE，兩個 pass 間各有一次 color attachment barrier。三條路徑都只做一次初始 layout transition、pipeline 綁定、viewport 和 push constants 設定。

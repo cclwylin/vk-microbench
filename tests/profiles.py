@@ -35,6 +35,7 @@ def check_catalog(exe):
         names = [value(cmd, "--case-id") for cmd in full]
         assert len(set(names)) == len(full) == count
         assert names == [Path(value(cmd, "--json")).stem for cmd in full]
+        assert runner(suite, exe, "--case", names[-1]) == [full[-1]]
         first = {}
         for name, cmd in zip(names, full):
             first.setdefault(name[:2], cmd)
@@ -51,6 +52,12 @@ def check_catalog(exe):
     selected = runner(0, exe, "--profile", "smoke", "--id", "3", "--id", "9", "--max-kib", "64")
     assert len(selected) == 2 and value(selected[1], "--kib") == "64"
     assert len(runner(0, exe, "--id", "8", "--max-kib", "64")) == 5
+    assert not runner(0, exe, "--case", "08-chase-128k", "--max-kib", "64", failure="unknown --case")
+    assert not runner(0, exe, "--case", "05-cs", failure="unknown --case")
+    assert not runner(0, exe, "--case", "05-cs-8", "--id", "5", failure="--case")
+    assert not runner(0, exe, "--case", "05-cs-8", "--case", "05-ps-8", failure="only once")
+    for profile in ("smoke", "trace"):
+        assert not runner(0, exe, "--case", "05-cs-8", "--profile", profile, failure="--profile full")
     for limit in ("0", "-1", "inf", "nan"):
         runner(0, exe, "--timeout", limit, failure="positive finite")
 
@@ -67,6 +74,11 @@ def check_boundaries(exe):
         [f"19-{memory}-fan-{n}" for memory in ("ssbo", "shared") for n in range(1, 65)])
     assert [value(cmd, "--op") for cmd in p2] == [
         f"39-{mode}-{n}" for n in (1, 4, 16, 64) for mode in ("renderpass", "dynamic", "dynamic-khr")]
+    assert runner(1, exe, "--boundaries", "--case", "14-prefix-32") == [p1[32]]
+    assert not runner(1, exe, "--boundaries", "--case", "14-prefix-32", "--wave-size", "16",
+                      failure="unknown --case")
+    assert runner(2, exe, "--boundaries", "--case", "39-dynamic-khr-64") == [p2[-1]]
+    assert not runner(2, exe, "--case", "39-dynamic-khr-64", failure="unknown --case")
     for wave in (4, 8, 16, 32, 64):
         prefix = runner(1, exe, "--boundaries", "--id", "14", "--wave-size", str(wave))
         assert len(prefix) == wave + 1 and value(prefix[-1], "--op") == f"14-prefix-{wave}"
@@ -119,6 +131,13 @@ def check_execution(tmp):
     exe = tmp / "fake"
     exe.write_text(FAKE)
     exe.chmod(0o700)
+    one = tmp / "one"
+    flags = ["--run", "--verify", "--out", str(one)]
+    assert not runner(1, exe, *flags, "--case", "14-missing", failure="unknown --case")
+    assert not one.exists()
+    checked = runner(0, exe, *flags, "--case", "05-cs-32")
+    assert len(checked) == 1 and "--verify" in checked[0] and value(checked[0], "--op") == "cs"
+    assert list(one.iterdir()) == [one / "05-cs-32.json"]
     run = ["--run", "--out", str(tmp), "--profile", "smoke", "--verify"]
     single = [*run, "--id", "6"]
     runner(0, exe, *single, "--timeout", "0.2", failure="06-fma-16-c1 timed out", mode="sleep")

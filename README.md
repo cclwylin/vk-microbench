@@ -46,6 +46,55 @@ Debian/Ubuntu: `sudo apt install libvulkan-dev glslang-tools mesa-vulkan-drivers
 ./vk-microbench --json results.json
 ```
 
+### Headless CI and simulator runs
+
+The executable creates no surface, swapchain or window. On Linux or inside
+Docker, provide the Vulkan loader and an executing ICD. Lavapipe works
+without a GPU. A hardware ICD also needs access to its device. Neither X11
+nor Wayland is required. The following checks use the same executable.
+
+```sh
+set -e
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+bin=./build/vk-microbench
+"$bin" --profile smoke
+"$bin" --profile smoke --test pixel --verify --json pixel.json
+"$bin" --profile smoke --test stage --op cs --verify --json cs.json
+"$bin" --profile smoke --test stage --op vs --vertices 96 --iterations 4
+"$bin" --profile smoke --test stage --op ps --width 64 --height 16
+"$bin" --profile smoke --test memory --op chase --kib 8 --steps 32 --verify
+"$bin" --profile smoke --test overlap --frames 3 --iterations 2 --verify
+```
+
+Use the CS command on a compute-only device. Successful execution returns
+0, an argument or execution error returns 1, and unsupported optional
+presets can return 77. Add `--verify` on supported workloads to require an
+output check. Omit it when collecting a clean simulator trace.
+
+The executable's `--profile smoke` supplies small, untimed defaults. Explicit
+sizes take precedence in either argument order. With no `--test` it runs
+one triangle, one pixel and one texel configuration. Pick one with
+`--test` for a single workload. The elapsed time depends on the ICD and
+simulator. Smoke rejects clock mode, `--target-ms` and `--repeats`.
+
+| Workload | Smoke defaults | Controls |
+|---|---|---|
+| Triangle | 64 triangles, 32×32 target | `--triangles`, `--tri-rt` |
+| Pixel / texel | 32×32, one layer or one sample per pixel, 32×32 texture | `--width`, `--height`, `--layers` or `--samples`, `--tex-size` |
+| Stage VS / PS | 384 vertices on the original VS grid or a 32×32 PS target, one iteration | `--vertices` (3–24576, multiple of 3) or `--width` and `--height`, plus `--iterations` |
+| Stage CS / FMA | One 64-thread group, one CS iteration or eight FMAs per thread | `--groups`, `--local-size`, `--iterations` |
+| Memory | 4 KiB, 64 dependent loads for chase | `--kib`, `--steps` for chase |
+| Overlap | Two frames, one iteration per stage | `--frames`, `--iterations` |
+| Command | One command, one group per split dispatch | `--commands`, `--groups` for dispatch-split |
+
+For the three rate tests smoke implies `--no-sweep --fixed-passes 1`.
+`--profile full` preserves the original defaults, including the timed
+rate sweep on hardware. For full-size **untimed** graphics captures use
+`--profile full --test pixel --no-sweep --fixed-passes 1`. Fixed simulator
+workloads stay untimed. Explicit native profiles are recorded in JSON.
+P1–P6 presets keep their specified sizes and reject native smoke. Use
+the Python runners below to select a subset of them.
+
 ## Fixed workloads for simulator captures
 
 The P0–P6 catalogs contain **707 fixed cases across 96 topics**. For
@@ -55,6 +104,17 @@ For finer sweeps see [lane masks and memory](#optional-lane-and-memory-sweeps)
 and [dynamic rendering](#render-pass-and-dynamic-rendering).
 
 ### Choosing a capture
+
+Use `--case NAME` on a runner to select exactly one catalog entry, including
+its original parameters. The executable's `--case-id` labels a capture.
+The runner accepts `--case` with the default full profile and rejects
+`--id`, repeated names and unknown cases. Select the optional catalog
+with `--boundaries`. Omit `--run` to print the command.
+
+```sh
+python3 tools/p0.py --case 05-cs-32 --run --verify --timeout 90 --out cs-check
+python3 tools/p2.py --boundaries --case 39-dynamic-khr-16
+```
 
 All seven runners accept the same profiles. Counts below are totals across
 the runners before device-specific skips, using their default sizes.
@@ -153,7 +213,7 @@ shader and workload settings.
   to record exactly N passes per selected configuration. Each pass has
   one draw except pixel, which has one draw per layer. JSON includes
   `draw_calls` and `work_per_pass` and omits measured rates and times.
-  Without this flag the original timed sweep remains the default.
+  Native smoke sets this flag automatically. Full defaults to a timed sweep.
 - P0 pixel verification requires `--test pixel --no-sweep --fixed-passes N`
   with RGBA8. It checks every resolved channel with a rounding tolerance
   and saves `image_checksum`. Verification clears the blend destination to

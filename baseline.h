@@ -8,6 +8,7 @@ namespace baseline {
 struct Options {
   std::string op;
   uint32_t commands=1, groups=64, local=64, chains=1, kib=64, requests=1, steps=0;
+  uint32_t vertices=24576;
   bool verify=false;
   std::vector<std::string> options;
 };
@@ -25,6 +26,7 @@ static bool compute(){
 static bool parse(int argc,char** argv,int& i){
   std::string v,key=argv[i];
   if(argVal(argc,argv,i,"--op",v)) opt.op=v;
+  else if(argVal(argc,argv,i,"--vertices",v)) opt.vertices=overlap::number("--vertices",v,3,24576);
   else if(argVal(argc,argv,i,"--commands",v)) opt.commands=overlap::number("--commands",v,1,4096);
   else if(argVal(argc,argv,i,"--groups",v)) opt.groups=overlap::number("--groups",v,1,65535);
   else if(argVal(argc,argv,i,"--local-size",v)) opt.local=overlap::number("--local-size",v,1,256);
@@ -47,6 +49,7 @@ static bool validate(){
   const auto& op=opt.op;
   for(const auto& key:opt.options){
     bool valid=key=="--op" || key=="--verify";
+    if(key=="--vertices") valid=O.test=="stage" && op=="vs";
     if(key=="--commands") valid=O.test=="command";
     if(key=="--chains") valid=O.test=="fma";
     if(key=="--kib") valid=O.test=="memory";
@@ -69,6 +72,7 @@ static bool validate(){
       return fail("--commands must evenly divide 4096 quads or --groups");
   }else if(O.test=="stage"){
     if(op!="vs" && op!="ps" && op!="cs") return fail("stage requires --op vs, ps or cs");
+    if(opt.vertices%3) return fail("--vertices must be a multiple of 3");
   }else if(O.test=="memory"){
     if(op!="chase" && op!="read" && op!="write" && op!="copy")
       return fail("memory requires --op chase, read, write or copy");
@@ -129,10 +133,10 @@ template<size_t N> static VkShaderModule module(const uint32_t (&code)[N]){
 static void draw(Manifest& m){
   const bool ps=opt.op=="ps";
   const uint32_t draws=O.test=="stage"?1:opt.commands;
-  const uint32_t vertices=opt.op=="draw-zero"?0:(opt.op=="draw-min" || ps)?3:24576/draws;
+  const uint32_t vertices=opt.op=="draw-zero"?0:(opt.op=="draw-min" || ps)?3:opt.vertices/draws;
   // VS uses the grid with its varying consumed by a trivial fragment shader.
   // PS uses a single fullscreen triangle and the same arithmetic in the FS.
-  Target target(256,256,VK_FORMAT_R8G8B8A8_UNORM,1,false);
+  Target target(ps?O.width:256,ps?O.height:256,VK_FORMAT_R8G8B8A8_UNORM,1,false);
   PipeCfg cfg;
   cfg.vs=ps?module(kQuadVert):module(kCaptureVert);
   cfg.fs=ps?module(kHeavyFrag):module(kPassFrag);
@@ -153,7 +157,7 @@ static void draw(Manifest& m){
   vkDestroyShaderModule(C.dev,cfg.vs,nullptr);
   m.field("draws",draws); m.field("vertices_per_draw",vertices);
   m.field("vertices",draws*vertices); m.field("iterations",iterations);
-  m.field("width",256); m.field("height",256);
+  m.field("width",target.w); m.field("height",target.h);
 }
 
 // Keep all nodes in a single cycle. A shuffled successor array alone can

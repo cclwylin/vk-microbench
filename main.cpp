@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 #include "shaders_spv.h"
@@ -17,7 +19,7 @@
   fprintf(stderr,"Vulkan error %d at %s:%d\n",(int)r,__FILE__,__LINE__); exit(1);} }while(0)
 
 struct Options{
-  std::string test="all", json, caseId, topology="list", format="rgba8", filter="linear";
+  std::string test="all", json, caseId, profile, topology="list", format="rgba8", filter="linear";
   int device=-1, repeats=5;
   double targetMs=200.0;
   uint32_t triangles=1000000, width=1920, height=1080, layers=16;
@@ -35,10 +37,27 @@ static bool argVal(int argc,char**argv,int&i,const char*name,std::string&out){
   if(a.rfind(n+"=",0)==0){ out=a.substr(n.size()+1); return true; }
   return false;
 }
+static double positiveNumber(const char* flag,const std::string& value,double minimum){
+  char* end=nullptr;
+  double n=std::strtod(value.c_str(),&end);
+  if(*end || !std::isfinite(n) || n<=0 || n<minimum || n>std::numeric_limits<float>::max()){
+    fprintf(stderr,"invalid value for %s\n",flag); exit(1);
+  }
+  return n;
+}
+static bool toggle(const char* flag,const std::string& value){
+  if(value=="on") return true;
+  if(value=="off") return false;
+  fprintf(stderr,"%s expects on or off\n",flag); exit(1);
+}
 static void usage(){
   printf(
 "vk-microbench - offscreen rates and fixed simulator workloads\n"
 "Usage: vk-microbench [options]\n"
+"  Headless Vulkan (no surface or swapchain). Success 0, error 1, unsupported preset 77.\n"
+"  --profile full|smoke  full (default) or small untimed workloads for rates and P0\n"
+"                        smoke uses one fixed pass, no sweep. Explicit sizes override defaults.\n"
+"                        P1-P6 stay fixed. Use tools/pN.py --case NAME for one catalog case.\n"
 "  --test triangle|pixel|texel|all|overlap   (default all: three rate tests)\n"
 "  --test p6 --op NAME   see --list-p6, --verify for output checks\n"
 "  --test p5 --op NAME   see --list-p5, --verify for output checks\n"
@@ -63,10 +82,11 @@ static void usage(){
 "Pixel:    --width W --height H --layers N --format rgba8|bgra8|rgba16f\n"
 "          --msaa 1|2|4|8 --depth on|off --blend on|off\n"
 "Texel:    --samples N (per pixel) --tex-size PX --filter nearest|linear\n"
-"          --aniso F (1=off)  plus pixel width/height/format/msaa\n"
+"          --aniso F (1=off)  plus pixel width/height\n"
 "Command:  --op empty|draw-zero|draw-min|draw-split|dispatch-zero|dispatch-min|dispatch-split\n"
 "          --commands N (default 1), --groups N for dispatch-split\n"
 "Stage:    --op vs|ps|cs --iterations N (default 128)\n"
+"          VS: --vertices 3..24576 (multiple of 3), PS: --width W --height H (default 256 each)\n"
 "FMA:      --iterations N --chains 1|2|4|8 (total scalar FMA/thread, default 128)\n"
 "Compute:  --groups N --local-size N (default 64 each) --verify for output checks\n"
 "Memory:   --op chase|read|write|copy --kib N (power of two, default 64)\n"
@@ -701,16 +721,78 @@ static bool benchTexel(uint32_t w,uint32_t h,uint32_t samplesPerPx,uint32_t texS
 #include "p6.h"
 #include "p6_rt.h"
 
+// Apply defaults after parsing so an explicit size wins on either side of --profile.
+static bool workloadOptions(const std::set<std::string>& flags,bool rate,bool preset){
+  const bool stagePS=O.test=="stage" && baseline::opt.op=="ps";
+  const bool smoke=O.profile=="smoke";
+  if(preset && smoke)
+    return baseline::fail("P1-P6 workloads are fixed. Select a subset with tools/pN.py --profile smoke");
+  if(smoke && (O.overlapMode=="clock" || flags.count("--repeats") || flags.count("--target-ms")))
+    return baseline::fail("--profile smoke does not support timing or clock options");
+  if(O.test!="overlap" && (flags.count("--frames") || flags.count("--cs-order") || flags.count("--overlap-mode")))
+    return baseline::fail("--frames, --cs-order and --overlap-mode require --test overlap");
+  if(flags.count("--iterations") && O.test!="stage" && O.test!="fma" && O.test!="overlap")
+    return baseline::fail("--iterations requires --test stage, fma or overlap");
+  if((flags.count("--width") || flags.count("--height")) &&
+     !stagePS && O.test!="all" && O.test!="pixel" && O.test!="texel")
+    return baseline::fail("--width and --height require pixel, texel, all or stage --op ps");
+  if(O.test!="all" && O.test!="triangle" && (flags.count("--triangles") || flags.count("--tri-size") ||
+     flags.count("--tri-rt") || flags.count("--topology")))
+    return baseline::fail("triangle settings require --test triangle or all");
+  if(O.test!="all" && O.test!="pixel" && (flags.count("--layers") || flags.count("--format") ||
+     flags.count("--msaa") || flags.count("--depth") || flags.count("--blend")))
+    return baseline::fail("pixel settings require --test pixel or all");
+  if(O.test!="all" && O.test!="texel" && (flags.count("--samples") || flags.count("--tex-size") ||
+     flags.count("--filter") || flags.count("--aniso")))
+    return baseline::fail("texture settings require --test texel or all");
+  if(stagePS){
+    if(!flags.count("--width")) O.width=smoke?32:256;
+    if(!flags.count("--height")) O.height=smoke?32:256;
+  }
+  if(!smoke) return true;
+
+  if(rate){
+    O.sweep=false;
+    if(!O.fixedPasses) O.fixedPasses=1;
+    if(!flags.count("--triangles")) O.triangles=64;
+    if(!flags.count("--tri-rt")) O.triRT=32;
+    if(!flags.count("--width")) O.width=32;
+    if(!flags.count("--height")) O.height=32;
+    if(!flags.count("--layers")) O.layers=1;
+    if(!flags.count("--samples")) O.samples=1;
+    if(!flags.count("--tex-size")) O.texSize=32;
+  }else{
+    auto& opt=baseline::opt;
+    if(!flags.count("--iterations")) O.iterations=O.test=="fma"?8:1;
+    if(!flags.count("--vertices") && opt.op=="vs") opt.vertices=384;
+    if(!flags.count("--groups")) opt.groups=opt.op=="dispatch-split"?opt.commands:1;
+    if(!flags.count("--kib")) opt.kib=4;
+    if(!flags.count("--steps") && opt.op=="chase") opt.steps=64;
+  }
+  return true;
+}
+
 int main(int argc,char**argv){
+  std::set<std::string> flags;
   bool listDevices=false,waveSet=false;
   std::string presetOverride;
   for(int i=1;i<argc;i++){
     std::string v,flag=argv[i];
     flag=flag.substr(0,flag.find('='));
-    if(flag!="--test" && flag!="--device" && flag!="--op" && flag!="--verify" &&
+    flags.insert(flag);
+    if(flag!="--test" && flag!="--profile" && flag!="--device" && flag!="--op" && flag!="--verify" &&
        flag!="--wave-size" && flag!="--json" && flag!="--case-id" && flag!="--offsets") presetOverride=flag;
     if(argVal(argc,argv,i,"--test",v)) O.test=v;
-    else if(argVal(argc,argv,i,"--json",v)) O.json=v;
+    else if(argVal(argc,argv,i,"--profile",v)){
+      if(!O.profile.empty() || (v!="full" && v!="smoke")){
+        fprintf(stderr,"specify --profile full or smoke once\n"); return 1;
+      }
+      O.profile=v;
+    }
+    else if(argVal(argc,argv,i,"--json",v)){
+      if(v.empty()){ fprintf(stderr,"--json needs a filename\n"); return 1; }
+      O.json=v;
+    }
     else if(argVal(argc,argv,i,"--case-id",v)){
       if(v.empty() || v.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
                         !=std::string::npos){
@@ -718,24 +800,24 @@ int main(int argc,char**argv){
       }
       O.caseId=v;
     }
-    else if(argVal(argc,argv,i,"--device",v)) O.device=atoi(v.c_str());
-    else if(argVal(argc,argv,i,"--repeats",v)) O.repeats=atoi(v.c_str());
-    else if(argVal(argc,argv,i,"--target-ms",v)) O.targetMs=atof(v.c_str());
-    else if(argVal(argc,argv,i,"--triangles",v)) O.triangles=strtoul(v.c_str(),nullptr,10);
-    else if(argVal(argc,argv,i,"--tri-size",v)) O.triSize=strtoul(v.c_str(),nullptr,10);
-    else if(argVal(argc,argv,i,"--tri-rt",v)) O.triRT=strtoul(v.c_str(),nullptr,10);
+    else if(argVal(argc,argv,i,"--device",v)) O.device=overlap::number("--device",v,0,INT32_MAX);
+    else if(argVal(argc,argv,i,"--repeats",v)) O.repeats=overlap::number("--repeats",v,1,INT32_MAX);
+    else if(argVal(argc,argv,i,"--target-ms",v)) O.targetMs=positiveNumber("--target-ms",v,0);
+    else if(argVal(argc,argv,i,"--triangles",v)) O.triangles=overlap::number("--triangles",v,1,UINT32_MAX/3);
+    else if(argVal(argc,argv,i,"--tri-size",v)) O.triSize=overlap::number("--tri-size",v,1,UINT32_MAX);
+    else if(argVal(argc,argv,i,"--tri-rt",v)) O.triRT=overlap::number("--tri-rt",v,1,UINT32_MAX);
     else if(argVal(argc,argv,i,"--topology",v)) O.topology=v;
-    else if(argVal(argc,argv,i,"--width",v)) O.width=strtoul(v.c_str(),nullptr,10);
-    else if(argVal(argc,argv,i,"--height",v)) O.height=strtoul(v.c_str(),nullptr,10);
-    else if(argVal(argc,argv,i,"--layers",v)) O.layers=strtoul(v.c_str(),nullptr,10);
+    else if(argVal(argc,argv,i,"--width",v)) O.width=overlap::number("--width",v,1,UINT32_MAX);
+    else if(argVal(argc,argv,i,"--height",v)) O.height=overlap::number("--height",v,1,UINT32_MAX);
+    else if(argVal(argc,argv,i,"--layers",v)) O.layers=overlap::number("--layers",v,1,UINT32_MAX);
     else if(argVal(argc,argv,i,"--format",v)) O.format=v;
-    else if(argVal(argc,argv,i,"--msaa",v)) O.msaa=strtoul(v.c_str(),nullptr,10);
-    else if(argVal(argc,argv,i,"--depth",v)) O.depth=(v=="on");
-    else if(argVal(argc,argv,i,"--blend",v)) O.blend=(v=="on");
-    else if(argVal(argc,argv,i,"--samples",v)) O.samples=strtoul(v.c_str(),nullptr,10);
-    else if(argVal(argc,argv,i,"--tex-size",v)) O.texSize=strtoul(v.c_str(),nullptr,10);
+    else if(argVal(argc,argv,i,"--msaa",v)) O.msaa=overlap::number("--msaa",v,1,8);
+    else if(argVal(argc,argv,i,"--depth",v)) O.depth=toggle("--depth",v);
+    else if(argVal(argc,argv,i,"--blend",v)) O.blend=toggle("--blend",v);
+    else if(argVal(argc,argv,i,"--samples",v)) O.samples=overlap::number("--samples",v,1,INT32_MAX);
+    else if(argVal(argc,argv,i,"--tex-size",v)) O.texSize=overlap::number("--tex-size",v,1,UINT32_MAX);
     else if(argVal(argc,argv,i,"--filter",v)) O.filter=v;
-    else if(argVal(argc,argv,i,"--aniso",v)) O.aniso=atof(v.c_str());
+    else if(argVal(argc,argv,i,"--aniso",v)) O.aniso=positiveNumber("--aniso",v,1);
     else if(argVal(argc,argv,i,"--frames",v)) O.frames=overlap::number("--frames",v,2,8);
     else if(argVal(argc,argv,i,"--iterations",v)) O.iterations=overlap::number("--iterations",v,1,4096);
     else if(argVal(argc,argv,i,"--cs-order",v)) O.csOrder=v;
@@ -808,6 +890,7 @@ int main(int argc,char**argv){
   bool doBaseline=baseline::isTest() || preset;
   bool rate=O.test=="all" || O.test=="triangle" || O.test=="pixel" || O.test=="texel";
   if(!rate && !doOverlap && !doBaseline){ fprintf(stderr,"unknown --test\n"); return 1; }
+  if(!workloadOptions(flags,rate,preset)) return 1;
   if(rate && ((O.topology!="list" && O.topology!="strip") ||
               (O.filter!="nearest" && O.filter!="linear"))){
     fprintf(stderr,"expected --topology list|strip and --filter nearest|linear\n"); return 1;
@@ -872,6 +955,19 @@ int main(int argc,char**argv){
   printf("device: %s (api %u.%u.%u, timestampPeriod %.1f ns)\n",C.props.deviceName,
          VK_VERSION_MAJOR(C.props.apiVersion),VK_VERSION_MINOR(C.props.apiVersion),
          VK_VERSION_PATCH(C.props.apiVersion),(double)C.props.limits.timestampPeriod);
+  const auto& limits=C.props.limits;
+  auto fitsTarget=[&](uint32_t w,uint32_t h){
+    return w<=limits.maxFramebufferWidth && h<=limits.maxFramebufferHeight &&
+           w<=limits.maxImageDimension2D && h<=limits.maxImageDimension2D;
+  };
+  if(((O.test=="all" || O.test=="triangle") && !fitsTarget(O.triRT,O.triRT)) ||
+     ((O.test=="all" || O.test=="texel") && O.texSize>limits.maxImageDimension2D) ||
+     ((O.test=="all" || O.test=="pixel" || O.test=="texel" ||
+       (O.test=="stage" && baseline::opt.op=="ps")) && !fitsTarget(O.width,O.height))){
+    fprintf(stderr,"requested image dimensions exceed Vulkan device limits\n");
+    vkDestroyInstance(C.inst,nullptr);
+    return 1;
+  }
   if(rate && !O.fixedPasses && !C.props.limits.timestampComputeAndGraphics)
     fprintf(stderr,"warning: timestamps may not be supported on graphics queue\n");
 

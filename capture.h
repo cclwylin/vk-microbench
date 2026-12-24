@@ -149,6 +149,7 @@ static void write(std::ostream& out){
      <<",\n  \"driver_version\": "<<C.props.driverVersion
      <<", \"queue_family\": "<<C.qfam<<", \"submit_count\": "<<submits;
   if(!O.caseId.empty()) out<<",\n  \"case_id\": "<<quote(O.caseId);
+  if(!O.profile.empty()) out<<",\n  \"profile\": "<<quote(O.profile);
   array("enabled_features",features);
   array("enabled_extensions",extensions);
   array("enabled_instance_extensions",instanceExtensions);

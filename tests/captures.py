@@ -41,6 +41,7 @@ class Captures(unittest.TestCase):
 
     def test_join_by_case_and_missing_metrics(self):
         self.manifest(self.new, "renamed", case_id="a", verified=False, queue_family=0,
+                      profile="smoke", frames=3, iterations=2, groups_x=8, local_size=32,
                       submit_count=4, workload_submits=2, image_checksum=0, compute_checksum=123,
                       rendering_path="dynamic-khr", passes=4, subgroup_size=16, stride_words=31,
                       fan_in=7, tail_lanes=1,
@@ -63,6 +64,9 @@ b,1,2,VS,0,20,25,
         a, b, c = self.invoke("--overlap", self.csv)
         self.assertEqual((a["case_id"], a["manifest"]), ("a", "renamed.json"))
         self.assertEqual((a["verified"], a["queue_family"]), ("false", "0"))
+        self.assertEqual([a[k] for k in ("profile", "frames", "iterations", "groups_x", "local_size")],
+                         ["smoke", "3", "2", "8", "32"])
+        self.assertEqual(b["profile"], "")
         self.assertEqual((a["image_checksum"], a["compute_checksum"]), ("0", "123"))
         self.assertEqual([a[k] for k in ("rendering_path", "passes", "subgroup_size",
                                          "stride_words", "fan_in", "tail_lanes")],

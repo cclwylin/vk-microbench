@@ -2,6 +2,7 @@
 // Optional cross-frame test. Uses the offscreen target and pipeline helpers in main.cpp.
 #pragma once
 #include <array>
+#include <charconv>
 #include <utility>
 #include "overlap_intervals.h"
 #include "overlap_spv.h"
@@ -9,12 +10,13 @@
 namespace overlap {
 
 static uint32_t number(const char* option,const std::string& text,uint32_t lo,uint32_t hi){
-  char* end=nullptr;
-  auto n=strtoul(text.c_str(),&end,10);
-  if(*end || n<lo || n>hi){
+  uint32_t n=0;
+  const auto end=text.data()+text.size();
+  const auto parsed=std::from_chars(text.data(),end,n);
+  if(parsed.ec!=std::errc{} || parsed.ptr!=end || n<lo || n>hi){
     fprintf(stderr,"%s expects an integer in [%u,%u]\n",option,lo,hi); exit(1);
   }
-  return (uint32_t)n;
+  return n;
 }
 
 static bool enableFeatures(VkPhysicalDeviceShaderClockFeaturesKHR& clock,VkPhysicalDeviceFeatures& feats){

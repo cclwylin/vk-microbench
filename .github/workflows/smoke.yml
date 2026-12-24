@@ -35,5 +35,7 @@ jobs:
           cmake --build build -j2
           VK_LOADER_DEBUG=layer ./build/vk-microbench --list-devices 2>loader.log
           grep -i 'Insert instance layer.*VK_LAYER_KHRONOS_validation' loader.log
-      - name: Check captures without timing
-        run: ctest --test-dir build -R '^(capture-.*|overlap-readback|simulator-p1-boundaries)$' --output-on-failure --no-tests=error
+      - name: Check headless captures without timing
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+          ctest --test-dir build -R '^(capture-.*|overlap-readback|simulator-p1-boundaries)$' --output-on-failure --no-tests=error

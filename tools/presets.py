@@ -38,8 +38,11 @@ def add_options(parser, suite, first, last):
     parser.add_argument("--bin", default="./build/vk-microbench")
     default_out = "captures" if suite == "p0" else "captures-" + suite
     parser.add_argument("--out", type=Path, default=Path(default_out))
-    parser.add_argument("--id", type=int, choices=range(first, last+1), action="append",
-                        help="repeat to select multiple topics, overriding the default smoke topics")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--id", type=int, choices=range(first, last+1), action="append",
+                           help="repeat to select multiple topics, overriding the default smoke topics")
+    selection.add_argument("--case", metavar="NAME", action="append",
+                           help="select a single exact case ID from the current catalog (full profile only)")
     parser.add_argument("--profile", choices=("smoke", "trace", "full"), default="full",
                         help="small subset, first case per topic, or all cases (default)")
     parser.add_argument("--timeout", type=timeout_seconds, metavar="SECONDS",
@@ -53,6 +56,18 @@ def add_options(parser, suite, first, last):
 
 
 def selected_cases(opts, cases):
+    if opts.case is not None:
+        if len(opts.case) != 1:
+            raise SystemExit("specify --case only once")
+        if opts.profile != "full":
+            raise SystemExit("--case requires --profile full")
+        name = opts.case[0]
+        for case in cases:
+            if case[0] == name:
+                yield case
+                return
+        raise SystemExit(f"unknown --case {name!r} in the selected catalog")
+
     smoke = opts.profile == "smoke"
     topics = opts.id or (SMOKE if smoke else None)
     selected = set()
@@ -119,13 +134,14 @@ def execute(suite, opts, name, cmd, path, verify):
 
 
 def run_cases(suite, opts, cases):
+    selected = list(selected_cases(opts, cases))
     if opts.run:
         try:
             opts.out.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise SystemExit(f"cannot create output directory: {exc}")
     skipped = passed = 0
-    for name, flags, can_verify in selected_cases(opts, cases):
+    for name, flags, can_verify in selected:
         topic = int(name[:2])
         path = opts.out / (name + ".json")
         cmd = [opts.bin, *flags, "--json", str(path)]

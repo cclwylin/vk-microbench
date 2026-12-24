@@ -9,6 +9,7 @@
 - 以 `c106401` 為基準。`3c04828` 修正 P6 的加速結構更新、alpha 邊界與逐輪驗證。`f08ae3f` 加入擷取資訊、runner profiles、讀回檢查、P1 選用參數、批次比較與 CI。
 - P0–P6 保留 **96 個主題、707 組固定設定**。選用的 `--boundaries` 可掃描 [P1 分支與記憶體](plan.md#p1-額外邊界掃描) 和 [P2 渲染路徑](plan.md#39-傳統-render-pass-與-dynamic-rendering)。
 - 七份 runner 的 `full` 合計 707 案，`trace` 每題取第一案共 96 案，`smoke` 選 17 案。P0 的記憶體預設上限在 smoke 為 4 KiB，其餘為 16 MiB。每份 runner 只跑所屬階段。
+- [單案與縮放](plan.md#ci-與-c-model-單案執行)可用執行檔的 `--profile smoke` 快速驗證，或用 runner 的 `--case NAME` 重現固定設定。原生 smoke 會關閉圖形計時。直接用 `--test stage --op cs` 可在只有 compute queue 的環境執行。
 
 ## 先驗證功能
 
@@ -25,12 +26,15 @@ cmake --build build -j2
 ```sh
 (
   set -e
+  unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
   export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
   export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
   ./build/vk-microbench --list-devices
-  ctest --test-dir build -R '^capture-smoke$' --output-on-failure --no-tests=error
+  ctest --test-dir build -R '^capture-(headless|smoke)$' --output-on-failure --no-tests=error
 )
 ```
+
+`capture-headless` 檢查小型負載、參數覆寫、單案重現、錯誤結束碼及未啟用 surface／swapchain 擴充。Linux 與 Docker 都需 Vulkan loader 和可執行 shader 的 ICD，無需顯示伺服器。一般成功回傳 0，參數或驗證失敗回傳 1，缺少選用硬體功能時可能回傳 77。CI 會另外檢查驗證層的警告和錯誤。
 
 完整回歸可在同一驗證環境執行 `ctest --test-dir build --output-on-failure`。要嚴格重現 **17/17** 並保留 manifest，在上述子 shell 內改跑以下命令。裝置不支援 RT 時，CTest smoke 允許跳過 P6，`--require-all` 會把跳過視為失敗。
 
@@ -97,6 +101,19 @@ Linux Lavapipe，Mesa 26.2.2-2，LLVM 21.1.8，Khronos validation layer 1.4.309�
 | **總計** | **01–96** | **697/707** | **10 案因裝置能力跳過** |
 
 另已確認 smoke 17/17 和 trace 96/96。137 個內嵌模組均通過 `spirv-val`。Pixel 讀回檢查 RGBA8 的各通道。Overlap 會比對同一批各幀的圖像和 CS buffer，跨驅動浮點結果可能不同。這些 checksum 不能證明有跨幀重疊。
+
+### 執行控制與無螢幕驗證
+
+以 `26a4a35` 為基準，比對七份 runner 的完整指令參數和順序。full 707 案、trace 96 案、smoke 17 案，及 P1／P2 預設寬度的選用掃描均相同。另抽查 10 案未指定原生 profile 的 JSON，新舊版本內容一致。
+
+Linux 清除顯示環境變數後執行 13 組指令，包含縮小的 VS、PS、CS、記憶體、跨幀和完整尺寸的不計時 Pixel。相同執行檔在 Docker 非 root、停用網路、無顯示伺服器的環境執行以下兩案，均通過讀回且結束碼為 0。兩邊各案的 JSON 除自行指定的 `case_id` 外一致。
+
+```sh
+./build/vk-microbench --profile smoke --test stage --op cs --verify --json cs.json
+./build/vk-microbench --profile smoke --test pixel --verify --json pixel.json
+```
+
+在這台 Linux 主機上，單獨對三項圖形 smoke 合併執行、CS 驗證及 Pixel 驗證各設 `timeout 5s`，三次都回傳 0。這是行程逾時檢查，硬體或 C-model 的完成時間取決於實際環境。以 runner 的 `--timeout` 設定單案逾時，原生 `--profile smoke` 僅縮減預設工作量。若自動化原本傳入無效數字或與所選測項無關的尺寸選項，請依 `--help` 修正。
 
 ### 邊界測項回歸
 
